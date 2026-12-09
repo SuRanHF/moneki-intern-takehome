@@ -8,7 +8,7 @@ from pathlib import Path
 
 from kbqa.cleaning import build_clean_db, clean_rows
 from kbqa.config import Settings
-from kbqa.index import content_key, load_index
+from kbqa.index import build_index, content_key, load_index
 from kbqa.loader import load_knowledge_base
 from kbqa.service import Service
 from kbqa.tools import DataTools
@@ -251,3 +251,24 @@ def test_loader_supports_md_txt_gbk_and_html(tmp_path: Path):
     assert "自助开具电子发票" in by_id["KB-061"].text
     assert "secret" not in by_id["KB-061"].text
     assert any("README.md" in w for w in warnings)
+
+
+def test_build_index_preserves_all_chunks_per_document(tmp_path: Path):
+    """一篇多章节/多行表格文档切出的全部片段都必须保留在索引里，不能按 doc_id 覆盖成最后一块。"""
+    doc = (
+        "---\ndoc_id: KB-040\ntitle: 过敏原对照表\n---\n\n"
+        "# 过敏原对照表\n\n"
+        "| 编号 | 商品 | 过敏原 |\n"
+        "|---|---|---|\n"
+        + "\n".join(f"| P{i:02d} | 商品{i:02d} | 麸质 |" for i in range(1, 16))
+        + "\n\n## 说明\n\n尾部说明文字。\n"
+    )
+    (tmp_path / "KB-040_过敏原对照表.md").write_text(doc, encoding="utf-8")
+
+    index = build_index(tmp_path)
+    chunks = index.chunks_of("KB-040")
+    assert len(chunks) >= 3
+    joined = "\n".join(chunk.text for chunk in chunks)
+    assert "商品01" in joined
+    assert "商品15" in joined
+    assert "尾部说明文字" in joined

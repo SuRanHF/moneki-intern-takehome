@@ -20,5 +20,5 @@ run:            ## 启动服务，默认 8000 端口
 test:           ## 跑测试
 	$(PY) -m pytest tests -q
 
-clean:          ## 删掉清洗表
-	rm -rf var
+clean:          ## 删掉清洗表与索引缓存
+	rm -rf var .cache

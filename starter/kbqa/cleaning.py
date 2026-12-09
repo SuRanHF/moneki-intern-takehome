@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -169,6 +170,40 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
+CLEANER_VERSION = "cleaner-2"
+
+
+def source_fingerprint(source: Path) -> str:
+    """源库内容与清洗版本号的指纹，用于感知 data/pos.db 替换。"""
+    digest = hashlib.sha256()
+    digest.update((CLEANER_VERSION + "\n").encode("ascii"))
+    with source.open("rb") as handle:
+        while True:
+            block = handle.read(65536)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def clean_db_is_current(source: Path, target: Path) -> bool:
+    """检查已有 clean.db 是否与当前 source_db 及清洗逻辑一致。"""
+    if not target.exists() or not source.exists():
+        return False
+    expected = source_fingerprint(source)
+    try:
+        conn = open_readonly(target)
+        try:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'source_fingerprint'"
+            ).fetchone()
+            return bool(row and row[0] == expected)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
 def build_clean_db(source: Path, target: Path) -> CleaningReport:
     """从只读的源库重建清洗表。返回清洗台账，供 `/api/health` 与数据质量面板使用。"""
     if not source.exists():
@@ -204,6 +239,10 @@ def build_clean_db(source: Path, target: Path) -> CleaningReport:
             (json.dumps(report.as_dict(), ensure_ascii=False),),
         )
         out.execute("INSERT INTO meta VALUES ('source_db', ?)", (source.name,))
+        out.execute(
+            "INSERT INTO meta VALUES ('source_fingerprint', ?)",
+            (source_fingerprint(source),),
+        )
         out.commit()
     finally:
         out.close()

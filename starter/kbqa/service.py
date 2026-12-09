@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from .answerer import Answerer
 from .schemas import Answer
-from .cleaning import build_clean_db
+from .cleaning import build_clean_db, clean_db_is_current
 from .docfacts import DocFacts
 from .config import Settings, load_settings
 from .entities import Catalog
@@ -39,7 +39,7 @@ class Service:
         settings = self.settings
         if getattr(self, "tools", None) is not None:
             self.tools.close()
-        if not only_if_missing or not settings.clean_db.exists():
+        if not only_if_missing or not clean_db_is_current(settings.source_db, settings.clean_db):
             build_clean_db(settings.source_db, settings.clean_db)
         self.tools = DataTools(settings.clean_db)
         self.index = load_index(settings.kb_dir, settings.index_path, rebuild=not only_if_missing)

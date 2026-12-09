@@ -47,8 +47,8 @@ class Settings:
 
     @property
     def index_path(self) -> Path:
-        # 索引缓存跟着仓库走，clone 下来就能直接起服务，不用等建索引。
-        return PROJECT_DIR / ".cache" / "index.json"
+        # 索引产物放在 var_dir，随 VAR_DIR 隔离且不提交进版本库。
+        return self.var_dir / "index.json"
 
     @property
     def live(self) -> bool:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from kbqa.cleaning import build_clean_db, clean_rows
 from kbqa.config import Settings
+from kbqa.index import content_key, load_index
 from kbqa.service import Service
 from kbqa.tools import DataTools
 
@@ -173,3 +174,44 @@ def test_health_kb_docs_counts_indexed_docs_not_all_files(tmp_path: Path):
         assert health["kb_docs"] == len(svc.index.docs_meta)
     finally:
         svc.tools.close()
+
+
+def test_index_cache_invalidates_on_kb_change_and_respects_var_dir(tmp_path: Path):
+    """契约 §5：知识库增删改必须让缓存键变化并触发重建，且索引产物受 VAR_DIR 隔离。"""
+    kb_dir = tmp_path / "kb"
+    var_dir = tmp_path / "var"
+    kb_dir.mkdir()
+    doc1 = kb_dir / "KB-001_手册.md"
+    doc1.write_text("# 手册\n初始内容", encoding="utf-8")
+
+    settings = _make_settings(tmp_path / "data", kb_dir, var_dir)
+    assert settings.index_path.parent == var_dir
+
+    key_before = content_key(kb_dir)
+    idx1 = load_index(kb_dir, settings.index_path)
+    assert set(idx1.docs_meta) == {"KB-001"}
+
+    # 新增文档 -> 缓存键必须变化，不传 rebuild=True 也能感知并重建
+    (kb_dir / "KB-002_新制度.md").write_text("# 新制度\n新增内容", encoding="utf-8")
+    key_added = content_key(kb_dir)
+    assert key_added != key_before
+    idx2 = load_index(kb_dir, settings.index_path)
+    assert set(idx2.docs_meta) == {"KB-001", "KB-002"}
+
+    # 修改已有文档内容 -> 缓存键再次变化
+    doc1.write_text("# 手册\n修改后的内容", encoding="utf-8")
+    key_edited = content_key(kb_dir)
+    assert key_edited != key_added
+    idx3 = load_index(kb_dir, settings.index_path)
+    assert "修改后的内容" in idx3.texts["KB-001"]
+
+
+def test_content_key_depends_on_kb_files(tmp_path: Path):
+    """content_key 必须对 kb_dir 的文件内容敏感，不能只哈希静态版本号。"""
+    kb_a = tmp_path / "kb_a"
+    kb_b = tmp_path / "kb_b"
+    kb_a.mkdir()
+    kb_b.mkdir()
+    (kb_a / "KB-001_a.md").write_text("# A\nhello", encoding="utf-8")
+    (kb_b / "KB-001_a.md").write_text("# A\nworld", encoding="utf-8")
+    assert content_key(kb_a) != content_key(kb_b)

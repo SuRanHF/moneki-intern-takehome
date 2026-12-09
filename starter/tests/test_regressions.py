@@ -10,7 +10,9 @@ from kbqa.cleaning import build_clean_db, clean_rows
 from kbqa.config import Settings
 from kbqa.index import build_index, content_key, load_index
 from kbqa.loader import load_knowledge_base
+from kbqa.retriever import Retriever
 from kbqa.service import Service
+from kbqa.tokenizer import tokenize
 from kbqa.tools import DataTools
 
 
@@ -272,3 +274,79 @@ def test_build_index_preserves_all_chunks_per_document(tmp_path: Path):
     assert "商品01" in joined
     assert "商品15" in joined
     assert "尾部说明文字" in joined
+
+
+def test_tokenize_chinese_bigrams_and_ascii_tokens():
+    """中文连续文本应按二元组切词，孤立单字保留，英文数字按词提取且去标点。"""
+    assert tokenize("外卖订单退款") == ["外卖", "卖订", "订单", "单退", "退款"]
+    assert tokenize("牛肉poke") == ["牛肉", "poke"]
+    assert tokenize("7 月 6 日，S03！") == ["7", "月", "6", "日", "s03"]
+    assert tokenize("三文鱼poke") == ["三文", "文鱼", "poke"]
+
+
+def test_retriever_handles_chinese_cross_lingual_version_and_top_k(tmp_path: Path):
+    """端到端检索回归：纯中文无空格查询、跨语言别名桥接、现行/历史版本过滤、以及恰好 top_k 条。"""
+    (tmp_path / "KB-003_别名词典.md").write_text(
+        "---\ndoc_id: KB-003\ntitle: 商品与门店别名词典\nstatus: 现行\neffective_from: 2026-03-01\n---\n\n"
+        "| 数据库写法 | 常见别名 | 说明 |\n"
+        "|---|---|---|\n"
+        "| 三文鱼poke | 鲑鱼波奇饭、Salmon Poke | 英文邮件写 Salmon |\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-012_退款政策_v1.md").write_text(
+        "---\ndoc_id: KB-012\ntitle: 退款政策 v1\nstatus: 已废止\neffective_from: 2025-10-01\nsuperseded_by: KB-013\n---\n\n"
+        "# 退款政策 v1\n\n外卖订单 72 小时内可以申请退款。\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-013_退款政策_v2.md").write_text(
+        "---\ndoc_id: KB-013\ntitle: 退款政策 v2\nstatus: 现行\neffective_from: 2026-06-15\n---\n\n"
+        "# 退款政策 v2\n\n外卖订单在送达后 24 小时内可以申请退款。\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-022_Supplier_Email.txt").write_text(
+        "Date: Sat, 04 Jul 2026 19:42:11 +0800\n"
+        "Subject: Salmon delivery rejected\n\n"
+        "We will issue a credit note of CNY 8,600 for the rejected salmon shipment.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-061_FAQ.html").write_text(
+        "<html><head><title>常见问题 FAQ</title></head>"
+        "<body><main><h2>怎么开发票？</h2><p>在小程序自助开具电子发票。</p></main></body></html>",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-014_员工折扣.md").write_text(
+        "---\ndoc_id: KB-014\ntitle: 员工餐与员工折扣制度\nstatus: 现行\neffective_from: 2025-07-01\n---\n\n"
+        "# 员工餐与员工折扣制度\n\n员工折扣 8 折，不可与促销活动叠加。\n",
+        encoding="utf-8",
+    )
+
+    index = build_index(tmp_path)
+    retriever = Retriever(index, today=date(2026, 9, 1))
+
+    # 1. 纯中文无空格查询命中现行版，排除已废止旧版（且必须是真实正分命中，不能靠 0 分补齐）
+    r_refund = retriever.search("外卖订单多久内可以申请退款", top_k=5)
+    assert len(r_refund.hits) == 5
+    got_refund = [h.doc_id for h in r_refund.hits]
+    assert r_refund.hits[0].doc_id == "KB-013"
+    assert r_refund.hits[0].score > 0
+    assert "KB-012" not in got_refund
+
+    # 2. 显式问旧版时可召回已废止文档且正分命中
+    r_old = retriever.search("旧版退款政策怎么规定的", top_k=5)
+    assert r_old.hits[0].doc_id == "KB-012"
+    assert r_old.hits[0].score > 0
+
+    # 3. 跨语言别名桥接：中文“三文鱼”正分命中英文邮件 KB-022
+    r_salmon = retriever.search("三文鱼断供赔了多少钱", top_k=5)
+    salmon_hits = {h.doc_id: h.score for h in r_salmon.hits}
+    assert salmon_hits.get("KB-022", 0.0) > 0
+
+    # 4. 纯中文短问句命中 HTML FAQ
+    r_faq = retriever.search("发票怎么开", top_k=5)
+    assert r_faq.hits[0].doc_id == "KB-061"
+    assert r_faq.hits[0].score > 0
+
+    # 5. 无命中查询也必须恰好返回 top_k 条且按分降序
+    r_miss = retriever.search("zzzqqq不存在的查询词", top_k=5)
+    assert len(r_miss.hits) == 5
+    assert [h.score for h in r_miss.hits] == sorted((h.score for h in r_miss.hits), reverse=True)

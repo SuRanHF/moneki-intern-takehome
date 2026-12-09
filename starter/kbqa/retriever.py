@@ -119,6 +119,8 @@ class Retriever:
         ends = self._effective_to.get(doc_id)
         if ends and as_of.isoformat() >= ends:
             return "该版本自 %s 起已被 %s 取代" % (ends, meta.get("superseded_by"))
+        if not ends and meta.get("status") == "已废止" and meta.get("superseded_by"):
+            return "该版本已废止并被 %s 取代" % meta.get("superseded_by")
         starts = meta.get("effective_from")
         if starts and starts > as_of.isoformat() and doc_id in self._in_chain:
             return "该版本自 %s 起才生效，晚于问题所指的 %s" % (starts, as_of.isoformat())
@@ -204,6 +206,8 @@ class Retriever:
     def _hit(self, position: int, score: float, filtered: list[dict], padded: bool = False) -> Hit:
         chunk = self.index.chunks[position]
         text, dropped = sanitize(chunk.text)
+        if not text.strip():
+            text = chunk.heading or chunk.doc_id
         if dropped:
             filtered.append(
                 {

@@ -62,8 +62,11 @@ def parse_amount(value: Optional[object]) -> tuple[Optional[int], str]:
     if not text:
         return None, "empty"
     try:
-        cents = int((Decimal(text) * 100).to_integral_value(rounding=ROUND_HALF_UP))
-    except (InvalidOperation, ValueError):
+        parsed = Decimal(text)
+        if not parsed.is_finite():
+            return None, "bad"
+        cents = int((parsed * 100).to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, OverflowError):
         return None, "bad"
     return cents, "ok"
 
@@ -75,11 +78,11 @@ def parse_qty(value: Optional[object]) -> Optional[int]:
         return None
     try:
         parsed = Decimal(text)
-    except (InvalidOperation, ValueError):
+        if not parsed.is_finite() or parsed != int(parsed):
+            return None
+        return int(parsed)
+    except (InvalidOperation, ValueError, OverflowError):
         return None
-    if parsed != int(parsed):
-        return None
-    return int(parsed)
 
 
 @dataclass

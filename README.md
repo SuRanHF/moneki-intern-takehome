@@ -71,7 +71,7 @@ cd starter
 make test           # 或: python -m pytest tests -q
 ```
 
-测试套件包含原有 17 个接口冒烟测试（已移除 `conftest.py` 中的假检索 monkeypatch，走真实检索链路）与 `tests/test_regressions.py` 中的 10 个隔离回归测试（全部使用临时夹具，不依赖特定一份 `data/` 或 `knowledge_base/`）。
+测试套件包含原有 17 个接口冒烟测试（已移除 `conftest.py` 中的假检索 monkeypatch，走真实检索链路）与 `tests/test_regressions.py` 中的 11 个隔离回归测试（全部使用临时夹具，不依赖特定一份 `data/` 或 `knowledge_base/`）。
 
 ---
 
@@ -100,3 +100,4 @@ make test           # 或: python -m pytest tests -q
 6. `cc70abd` `fix(index)`: 移除 `build_index` 按 `doc_id` 覆盖切片的逻辑，保留文档全部切片。
 7. `6516700` `fix(tokenizer)`: 实现中文字符二元组（保留孤立单字）+ ASCII 字母数字分词；补充 `retriever.py` 对已废止文档与清洗后空文本的防御兜底。
 8. `ceee6cb` `test`: 移除 `tests/conftest.py` 对 `Retriever.search` 的全局假桩覆盖，并新增切换数据集重建的端到端回归测试。
+9. 边界加固（后续提交）：`server.py` 严格校验 `YYYY-MM-DD` 防止 Python 3.11+ 放行 `20260601` 导致字符串比较错位；`cleaning.py` 防御 `NaN`/`Infinity` 与非字符串/非整数输入。

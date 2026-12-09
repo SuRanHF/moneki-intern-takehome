@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 
 from kbqa import rebuild as rebuild_mod
-from kbqa.cleaning import build_clean_db, clean_rows
+from kbqa.cleaning import build_clean_db, clean_rows, parse_amount, parse_qty
 from kbqa.config import Settings
 from kbqa.index import build_index, content_key, load_index
 from kbqa.loader import load_knowledge_base
@@ -420,3 +420,17 @@ def test_rebuild_cli_switches_data_and_kb_cleanly(tmp_path: Path, monkeypatch):
         assert ret[0]["doc_id"] == "KB-102"
     finally:
         svc_b.tools.close()
+
+
+def test_parse_amount_and_qty_reject_non_finite_and_bad_dates(client):
+    """边界加固：NaN/Infinity 不崩溃，紧凑格式日期 20260601 按非 YYYY-MM-DD 返回 400。"""
+    assert parse_amount("NaN") == (None, "bad")
+    assert parse_amount("Infinity") == (None, "bad")
+    assert parse_amount("-Infinity") == (None, "bad")
+    assert parse_amount(0) == (0, "ok")
+    assert parse_qty("NaN") is None
+    assert parse_qty("Infinity") is None
+    assert parse_qty("1.5") is None
+
+    resp = client.get("/api/metrics/summary", params={"start": "20260601", "end": "2026-06-30"})
+    assert resp.status_code == 400

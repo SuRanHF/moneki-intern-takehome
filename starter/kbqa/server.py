@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from typing import Any, Optional
 
@@ -47,11 +48,19 @@ class RetrieveRequest(BaseModel):
     top_k: int = Field(default=5, ge=1)
 
 
+_STRICT_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 def _bad_date(*values: str) -> Optional[JSONResponse]:
     for value in values:
+        if not isinstance(value, str) or not _STRICT_ISO_DATE.match(value):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "日期格式必须是 YYYY-MM-DD，收到 %r" % value},
+            )
         try:
             date.fromisoformat(value)
-        except (TypeError, ValueError):
+        except ValueError:
             return JSONResponse(
                 status_code=400,
                 content={"error": "日期格式必须是 YYYY-MM-DD，收到 %r" % value},

@@ -6,6 +6,7 @@ from datetime import date
 import sqlite3
 from pathlib import Path
 
+from kbqa import rebuild as rebuild_mod
 from kbqa.cleaning import build_clean_db, clean_rows
 from kbqa.config import Settings
 from kbqa.index import build_index, content_key, load_index
@@ -350,3 +351,72 @@ def test_retriever_handles_chinese_cross_lingual_version_and_top_k(tmp_path: Pat
     r_miss = retriever.search("zzzqqq不存在的查询词", top_k=5)
     assert len(r_miss.hits) == 5
     assert [h.score for h in r_miss.hits] == sorted((h.score for h in r_miss.hits), reverse=True)
+
+
+def test_rebuild_cli_switches_data_and_kb_cleanly(tmp_path: Path, monkeypatch):
+    """契约 §5：替换 data/ 与 knowledge_base/ 后执行 rebuild，清洗表与索引必须全部刷新。"""
+    data_a = tmp_path / "data_a"
+    kb_a = tmp_path / "kb_a"
+    data_b = tmp_path / "data_b"
+    kb_b = tmp_path / "kb_b"
+    var_dir = tmp_path / "var"
+    for d in (data_a, kb_a, data_b, kb_b):
+        d.mkdir()
+
+    _make_source_db(
+        data_a / "pos.db",
+        [("ORD001", "2026-06-01", "S01", "P01", "1", "32.00", "微信")],
+    )
+    (kb_a / "KB-001_旧资料.md").write_text("# 旧资料\n旧文档内容", encoding="utf-8")
+
+    monkeypatch.setenv("DATA_DIR", str(data_a))
+    monkeypatch.setenv("KB_DIR", str(kb_a))
+    monkeypatch.setenv("VAR_DIR", str(var_dir))
+    assert rebuild_mod.main() == 0
+
+    svc_a = Service()
+    try:
+        assert svc_a.health()["kb_docs"] == 1
+        assert svc_a.health()["valid_sales_rows"] == 1
+        assert svc_a.metrics_summary("2026-06-01", "2026-06-01")["net_revenue"] == 32.0
+    finally:
+        svc_a.tools.close()
+
+    # 切换到第二套数据与知识库（模拟第二轮评测）
+    _make_source_db(
+        data_b / "pos.db",
+        [
+            ("ORD101", "2026-06-01", "S01", "P01", "2", "64.00", "微信"),
+            ("ORD101", "2026-06-01", "S01", "P02", "1", "10.00", "微信"),
+            ("ORD101", "2026-06-02", "S01", "P02", "1", "-10.00", "微信"),
+        ],
+    )
+    (kb_b / "KB-101_新政策.md").write_text("# 新政策\n会员积分翻倍规则", encoding="utf-8")
+    (kb_b / "KB-102_新通知.txt").write_bytes(
+        "标题：临时停水通知\n\nS02 门店 6 月 5 日暂停营业一天。".encode("gb18030")
+    )
+    (kb_b / "README.md").write_text("# 非知识库文件", encoding="utf-8")
+
+    monkeypatch.setenv("DATA_DIR", str(data_b))
+    monkeypatch.setenv("KB_DIR", str(kb_b))
+    assert rebuild_mod.main() == 0
+
+    svc_b = Service()
+    try:
+        h = svc_b.health()
+        assert h["kb_docs"] == 2
+        assert h["valid_sales_rows"] == 3
+        m = svc_b.metrics_summary("2026-06-01", "2026-06-02")
+        assert m["net_revenue"] == 64.0
+        assert m["refund_amount"] == 10.0
+        assert m["orders"] == 1
+        assert m["qty"] == 2
+        daily = svc_b.metrics_daily("2026-06-01", "2026-06-03")["days"]
+        assert [d["date"] for d in daily] == ["2026-06-01", "2026-06-02", "2026-06-03"]
+        assert daily[2]["net_revenue"] == 0.0
+        assert daily[2]["aov"] is None
+        ret = svc_b.retrieve("临时停水哪家店暂停营业", top_k=2)["results"]
+        assert len(ret) == 2
+        assert ret[0]["doc_id"] == "KB-102"
+    finally:
+        svc_b.tools.close()

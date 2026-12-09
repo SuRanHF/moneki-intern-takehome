@@ -1,7 +1,7 @@
 """测试夹具。
 
-检索这块在测试里整个换成固定返回，这样测试就不用跟着知识库一起改，
-跑起来也快。要看真实检索效果直接起服务问两句就行。
+使用隔离的临时 VAR_DIR 启动真实服务（不覆盖 Retriever.search），
+避免伪造检索结果掩盖真实检索故障或污染同进程里的其它测试。
 """
 
 from __future__ import annotations
@@ -15,8 +15,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-FAKE_TEXT = "退款政策 v2 > 三、时限：外卖订单在订单送达后 24 小时内可以申请退款。"
-
 
 @pytest.fixture(scope="session")
 def client(tmp_path_factory):
@@ -26,26 +24,11 @@ def client(tmp_path_factory):
 
     from fastapi.testclient import TestClient
 
-    from kbqa import retriever as retriever_module
     from kbqa import server
 
-    def fake_search(self, query, top_k=5, **kwargs):
-        hit = retriever_module.Hit(
-            doc_id="KB-013",
-            chunk_id="KB-013#1",
-            score=42.0,
-            text=FAKE_TEXT,
-            source_text=FAKE_TEXT,
-            meta={"title": "退款政策 v2", "status": "现行"},
-        )
-        return retriever_module.SearchResult(
-            hits=[hit][:top_k],
-            query=query,
-            terms=[],
-            expansions=[],
-            filtered=[],
-            coverage=1.0,
-        )
-
-    retriever_module.Retriever.search = fake_search
-    return TestClient(server.app)
+    server._service = None
+    with TestClient(server.app) as test_client:
+        yield test_client
+    if server._service is not None:
+        server._service.tools.close()
+        server._service = None

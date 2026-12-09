@@ -1,0 +1,313 @@
+# 调试记录（第一轮）
+
+## 总览：初始基线与逐层去遮挡进展
+
+初始环境直接执行 `cd starter && python -m kbqa.rebuild` 启动服务，跑公开评测：
+
+```bash
+python3 eval/run_eval.py --base-url http://localhost:8000 --questions eval/public_questions.jsonl
+```
+
+初始得分 **7.00 / 22.00（31.8%）**（指标 2/6、检索 5/15、健康检查 0/1），但仓库自带 `pytest tests` 17 项全绿。
+
+逐步定位并按单个根因拆分修复后，公开评测得分演变如下（清楚体现了问题之间的互相遮挡）：
+
+| 阶段 | Commit | 指标 (6) | 检索 (15) | 健康检查 (1) | 总分 (22) | 关键变化 / 暴露出的下一层问题 |
+|---|---|---:|---:|---:|---:|---|
+| 初始基线 | `3af4d5c` | 2.00 | 5.00 | 0.00 | **7.00 (31.8%)** | `kb_docs=36`、`kb_chunks=25`、`valid_sales_rows=17839` |
+| 问题 1：清洗去重误按 `order_id` | `5728091` | 4.00 | 5.00 | 0.00 | **9.00 (40.9%)** | `valid_sales_rows=18168`、`M03`/`M06` 转绿；`M01`/`M02` 仍被指标 SQL 遮挡 |
+| 问题 2：`query_metrics` 沿用 v2 口径 | `522c871` | **6.00** | 5.00 | 0.00 | **11.00 (50.0%)** | 指标 6/6 全绿；`N01` 仍因 `kb_docs=36` 失败 |
+| 问题 3：`/api/health` 虚报目录文件数 | `22d09e7` | 6.00 | 5.00 | 0.00 | **11.00 (50.0%)** | 分数不变，但 `kb_docs` 从 `36` 暴露为真实值 **`25`**（差 10 篇） |
+| 问题 4：索引缓存键忽略 KB 与旧缓存固化 | `a08f512` | 6.00 | 5.00 | 0.00 | **11.00 (50.0%)** | 分数仍不变，但 `kb_docs` 从 `25` 升至 **`32`**，暴露缺 3 篇非 `.md` 文档 |
+| 问题 5：`loader` 丢弃 `.txt`/`.html` 及 OA 标题 | `ca58ce5` | 6.00 | 6.00 | **1.00** | **13.00 (59.1%)** | `N01` 全绿（`kb_docs=35`），`R03` 转绿；但 `kb_chunks=35` 仍只留 1 块/篇 |
+| 问题 6：`build_index` 按 `doc_id` 覆盖切片 | `cc70abd` | 6.00 | 9.00 | 1.00 | **16.00 (72.7%)** | `kb_chunks` 从 `35` 升至 **`186`**，`R02`/`R08`/`R10` 转绿；纯中文无空格题仍全挂 |
+| 问题 7：分词仅按空白切分 | `6516700` | **6.00** | **15.00** | **1.00** | **22.00 (100.0%)** | 全 22 题通过（检索 15/15，其中 13 题命中 Rank #1） |
+| 问题 8：测试夹具全局 monkeypatch 假检索 | `ceee6cb` | **6.00** | **15.00** | **1.00** | **22.00 (100.0%)** | `pytest tests` 27/27 全绿且走真实检索链路，不再掩盖检索故障 |
+
+---
+
+## 问题 1：数据清洗误按 `order_id` 去重，误删合法多行订单与退款行
+
+- **现象**：
+  - 公开评测 `N01` 报告 `valid_sales_rows` 期望 `18168`，实际 `17839`（少了 `329` 行）。
+  - `M06`（`GET /api/metrics/daily?start=2026-06-08&end=2026-06-12&store_id=S03`）在 `2026-06-12` 的 `orders=27` 完全正确，但 `net_revenue` 少了 `22.00`（期望 `842.0`，实际 `820.0`），`aov` 差 `-0.82`。
+  - `rebuild` 清洗台账输出：`"6_duplicate_row": 429, "kept_rows": 17839, "kept_refund_rows": 37`。
+- **假设**：
+  1. 最初怀疑 `DD-MM-YYYY` 日期解析方向搞反，或带 `¥` 前缀金额、大小写/空格门店编号被误判为脏数据丢弃（**验证后排除**）。
+  2. 其次怀疑 `6_duplicate_row`（429 行）偏高，是因为把同单号不同商品行或沿用原单号的退款行误判为重复行（**验证证实**）。
+- **验证**：
+  直接对只读 `data/pos.db` 运行统计脚本检查所有清洗步骤与被丢弃行：
+  ```text
+  bad_dates: ['2026-13-45', '', 'N/A', 'N/A', '2026-13-45', 'N/A', '', '2026-13-45']  # 共 8 行，日期解析无误
+  removed (按七字段去重): {'date': 8, 'amt_empty': 150, 'amt_bad': 0, 'qty': 30, 'store': 10, 'prod': 40, 'dup': 100}
+  kept: 18168  sales: 18086  refunds: 82
+
+  对比按 order_id 去重 vs 按七字段去重：
+  exact_dups: 100, false_drop_multi_sales: 284, false_drop_refunds: 45
+  examples_multi: [('ORD118029', '2026-08-31', 'S04', 'P15', 1, 600, '银行卡'), ...]
+  examples_ref:   [('ORD102227', '2026-05-17', 'S01', 'P14', 1, -1000, '银行卡'), ...]
+  ```
+  `284 + 45 = 329`，恰好等于 `18168 - 17839`！且全库 82 条退款行中有 45 条因为出现在原单之后被直接删掉，这就是为什么即便后续只修指标 SQL 也会被这处清洗错误遮挡。
+- **根因**：
+  `starter/kbqa/cleaning.py` 第 142–146 行（初始提交 `3af4d5c`）：明明拼出了七字段元组 `key = (order_id, day.isoformat(), store_id, product_id, qty, cents, payment)`，却在查重时写成了 `if order_id in seen:` 与 `seen.add(order_id)`，违反 `KB-001` §3.6。
+- **修复**：
+  commit `5728091`（将去重键改为完整七字段 `key`；同时加固 `parse_*` 对 `None`/数值型 SQLite 字段与非整数 `qty` 的处理，金额分换算显式使用 `ROUND_HALF_UP`）。
+- **回归测试**：
+  `tests/test_regressions.py::test_clean_rows_deduplicates_by_all_seven_fields`
+  - 修复前运行确实为红：
+    ```text
+    tests/test_regressions.py::test_clean_rows_deduplicates_by_all_seven_fields FAILED
+    >       assert report.removed["6_duplicate_row"] == 1
+    E       assert 3 == 1
+    ```
+  - 修复后转绿，评测总分由 `7.00` 升至 `9.00 / 22.00`（`M03`、`M06` 转绿；`valid_sales_rows` 达标 `18168`）。
+
+---
+
+## 问题 2：`GET /api/metrics/summary` 沿用已废止的 KB-002 v2 口径
+
+- **现象**：
+  - 修完问题 1 后，`M01`、`M02` 依然失败：
+    - `M01`（2026-06 整体）：`refund_amount` 实际 `0.0`（期望 `711.0`），`net_revenue`、`orders`、`qty`、`aov` 全错。
+    - `M02`（2026-07 S02）：`refund_amount` 实际 `0.0`（期望 `214.0`），其余四项同样偏离。
+  - 同时注意到 `M06` 走 `daily_metrics()` 已经通过，说明问题出在 `query_metrics()` 单独的 SQL 逻辑。
+- **假设**：
+  - `query_metrics()` 在查清洗表时过滤掉了退款行，并且订单数/客单价沿用了旧版 `KB-002`（v2：剔除退款行、按明细行数算订单数与客单价），而非现行 `KB-001`（v3）。
+- **验证**：
+  比对 `KB-001` §4 与 `starter/kbqa/tools.py` 中 `query_metrics()` 和 `daily_metrics()` / `payment_mix()` 的 SQL：
+  - `daily_metrics()`（L121–125）和 `payment_mix()`（L152–156）都已采用 `SUM(amount_cents)`、`COUNT(DISTINCT CASE WHEN is_refund=0 THEN order_id END)` 和 `SUM(CASE WHEN is_refund=0 THEN qty ELSE -qty END)`。
+  - 唯独 `query_metrics()`（L93–98）写了 `WHERE ... AND is_refund = 0`、把退款额写死成 `0`、订单数用 `COUNT(*)`、销量未扣除退款行 `qty`。
+  - 在 `pos.db` 上按 `KB-001` v3 重算验证：
+    ```text
+    M01: {'net_revenue': 157717.0, 'refund_amount': 711.0, 'orders': 4286, 'aov': 36.8, 'qty': 6572}
+    M02: {'net_revenue': 41098.0, 'refund_amount': 214.0, 'orders': 883, 'aov': 46.54, 'qty': 1333}
+    ```
+    与公开题库期望逐项完全一致。
+- **根因**：
+  `starter/kbqa/tools.py` 第 88–103 行（初始提交 `3af4d5c`）：`query_metrics()` 仍按已废止的 v2 口径查询，加了 `AND is_refund = 0`、退款金额硬编码 `0`、有效订单数用 `COUNT(*)`、销量未扣退款数量。
+- **修复**：
+  commit `522c871`（按 `KB-001` §4 改写 `query_metrics()` SQL：全行求和得净营业额、负金额绝对值和得退款额、`COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN order_id END)` 得有效订单数、正行减负行得销量；同时规范化可选参数 `store_id`/`product_id`）。
+- **回归测试**：
+  `tests/test_regressions.py::test_query_metrics_follows_kb001_v3`
+  - 修复前运行确实为红：
+    ```text
+    tests/test_regressions.py::test_query_metrics_follows_kb001_v3 FAILED
+    >           assert summary["net_revenue"] == 52.0
+    E           assert 84.0 == 52.0
+    ```
+  - 修复后转绿，指标接口 6/6 全部通过，评测总分由 `9.00` 升至 `11.00 / 22.00`。
+
+---
+
+## 问题 3：`/api/health` 的 `kb_docs` 直接统计磁盘文件数，掩盖真实入库文档数
+
+- **现象**：
+  - 初始基线中 `rebuild` 明确打印：`索引完成：25 篇文档，25 个片段`，但 `/api/health` 却返回 `"kb_docs": 36, "kb_chunks": 25`。
+  - 评测 `N01` 报 `kb_docs 差了 1.00`（期望 `35`，实际 `36`），表面上看像只是“多算了一个 `README.md`”。
+- **假设**：
+  - `/api/health` 没有读取索引元数据，而是遍历 `knowledge_base/` 数了所有文件（35 篇 `KB-xxx` + 1 份 `README.md` = 36），从而掩盖了索引里实际只有 25 篇文档的事实。
+- **验证**：
+  检查 `starter/kbqa/service.py` 第 70 行，证实其直接做了 `sum(1 for path in self.settings.kb_dir.rglob("*") if path.is_file())`，而同方法第 71 行 `kb_chunks` 读的是 `len(self.index.chunks)`。
+  同时在写回归测试时顺带发现：`Service.rebuild()` 重复调用时在 Windows 上因未先关闭旧 `self.tools` 的 SQLite 只读句柄，导致 `clean.db` `unlink` 抛 `PermissionError: [WinError 32]`，一并修复。
+- **根因**：
+  `starter/kbqa/service.py` 第 70 行（初始提交 `3af4d5c`）：未按契约 §1 返回实际进入索引的文档数 `len(self.index.docs_meta)`，而是扫描文件系统计数。
+- **修复**：
+  commit `22d09e7`（改为 `len(self.index.docs_meta)`，并在 `Service.rebuild()` 重建前关闭已有 `self.tools` 连接）。
+- **回归测试**：
+  `tests/test_regressions.py::test_health_kb_docs_counts_indexed_docs_not_all_files`
+  - 修复前运行确实为红：
+    ```text
+    tests/test_regressions.py::test_health_kb_docs_counts_indexed_docs_not_all_files FAILED
+    >           assert health["kb_docs"] == 2
+    E           assert 4 == 2
+    ```
+  - 修复后转绿。公开评测总分仍是 `11.00 / 22.00`，但 `N01` 立刻撕开遮挡，暴露真实问题：
+    ```text
+    ❌ expect.kb_docs：kb_docs 差了 -10.00（期望 35，实际 25）
+    ```
+
+---
+
+## 问题 4：索引缓存键完全忽略知识库内容、`rebuild` 不强制重建、陈旧缓存被提交进仓库
+
+- **现象**：
+  - 修复问题 3 后，即便重新执行 `python -m kbqa.rebuild`，输出仍是 `25 篇文档，25 个片段，缓存键 8651fac326e2`，而 `knowledge_base/` 里明明有 35 篇 `KB-xxx` 文档。
+  - `R01`（`KB-013`）、`R03`（`KB-062`）、`R04`（`KB-022`）、`R05`（`KB-061`）、`R08`（`KB-011`）、`R10`（`KB-029`）、`R11`（`KB-028`）、`R13`（`KB-026`）等 10 篇文档全部不在索引中。
+- **假设**：
+  - 仓库里预提交的 `starter/.cache/index.json` 是旧快照（仅 25 篇），且 `content_key(kb_dir)` 没有把目录内容纳入哈希，`rebuild.py` 又没传 `rebuild=True`，导致重建命令直接命中旧缓存、永远不会感知知识库变化。
+- **验证**：
+  检查 `starter/.cache/index.json`：
+  ```text
+  key: 8651fac326e24579cc7211a1dba52144e93a5947868c193e0c8391dd25a0ca21
+  docs count: 25
+  missing: KB-011, KB-013, KB-022, KB-025, KB-026, KB-027, KB-028, KB-029, KB-061, KB-062
+  ```
+  检查 `starter/kbqa/index.py` 第 23–27 行：`content_key(kb_dir: Path)` 接收了参数 `kb_dir` 却根本没有使用！且 `config.py` 第 51 行将 `index_path` 固定写死在 `PROJECT_DIR / ".cache" / "index.json"`，不随 `VAR_DIR` 隔离（运行临时 `VAR_DIR` 测试时还会把仓库里的 `.cache/index.json` 污染掉）。
+- **根因**：
+  1. `starter/kbqa/index.py` 第 23–27 行：`content_key(kb_dir)` 只哈希了静态版本号，完全忽略 `kb_dir` 文件列表与内容。
+  2. `starter/kbqa/rebuild.py` 第 22 行：调用 `load_index(settings.kb_dir, settings.index_path)` 未传 `rebuild=True`。
+  3. `starter/kbqa/config.py` 第 49–51 行与预提交文件 `starter/.cache/index.json`：索引产物放在仓库追踪的 `.cache/` 而非 `VAR_DIR`，且旧缓存随仓库提交。
+- **修复**：
+  commit `a08f512`：
+  - `content_key(kb_dir)` 纳入组件版本、`SUPPORTED_SUFFIXES` 以及 `kb_dir` 下所有非隐藏文件的相对路径、大小和内容 SHA-256；
+  - `rebuild.py` 强制传 `rebuild=True`；
+  - `config.py` 将 `index_path` 迁至 `self.var_dir / "index.json"`，从 Git 删除 `starter/.cache/index.json`，更新 `.gitignore` 与 `Makefile` `clean`；
+  - 顺手在 `cleaning.py` / `service.py` 为 `clean.db` 增加 `source_fingerprint`（源库 SHA-256 + 清洗版本号），即便替换 `DATA_DIR` 后直接起服务也能自动重建。
+- **回归测试**：
+  - `tests/test_regressions.py::test_content_key_depends_on_kb_files`
+  - `tests/test_regressions.py::test_index_cache_invalidates_on_kb_change_and_respects_var_dir`
+  - 修复前运行均变红：
+    ```text
+    FAILED tests/test_regressions.py::test_index_cache_invalidates_on_kb_change_and_respects_var_dir
+    E       AssertionError: assert WindowsPath('.../starter/.cache') == WindowsPath('.../var')
+    FAILED tests/test_regressions.py::test_content_key_depends_on_kb_files
+    E       AssertionError: assert '8651fac3...' != '8651fac3...'
+    ```
+  - 修复后转绿。重新运行 `rebuild` 后，索引从 `25 篇` 升至 **`32 篇`**（总分仍停留在 `11.00 / 22.00`，暴露出还少 3 篇文档）。
+
+---
+
+## 问题 5：文档加载器丢弃 `.txt` 与 `.html` 文件，且 OA 导出文档标题提取被页眉截断
+
+- **现象**：
+  - 修复缓存后，`knowledge_base/` 共 35 篇 `KB-xxx` 文档，但 `rebuild` 只加载了 `32 篇`，少了整整 3 篇。
+  - `R03`（`KB-062`，`.txt` GBK 编码）、`R04`（`KB-022`，`.txt` 英文邮件）、`R05`（`KB-061`，`.html` 官网 FAQ）全在缺失列表中。
+  - 与 `HANDOVER.md` 声称的“md、txt、html 三种格式都支持”完全相反。
+- **假设**：
+  - 最初怀疑是 GBK 解码或 HTML 解析抛异常被吞掉（**验证排除**：`loader.py` 的 `decode_bytes` 已支持 `gb18030`，`_VisibleText` 已实现 HTML 正文抽取）。
+  - 检查文件过滤条件后发现后缀白名单漏掉了 `.txt` 和 `.html`/`.htm`（**验证证实**）。
+- **验证**：
+  临时将 `loader.SUPPORTED_SUFFIXES` 扩充为 `{'.md', '.markdown', '.txt', '.html', '.htm'}` 运行加载检查：
+  ```text
+  Loaded docs: 35
+  KB-022 | txt  | eff=2026-07-04 | len=3210 | title=[Tasman Cold Chain Seafood] Salmon delivery...
+  KB-061 | html | eff=2026-03-01 | len= 779 | title=常见问题 FAQ
+  KB-062 | txt  | eff=2026-08-15 | len=1104 | title=合味餐饮管理（上海）有限公司   OA 公文系统   导出文件
+  ```
+  顺便发现了 `KB-062` 的标题问题：`_title_from_body()` 遇到第 2 行 OA 抬头就提前 `return`，导致第 214 行专门写的 `if stripped.startswith("标题："):` 根本执行不到；修正为优先扫描前 30 行的 `Subject:` / `标题：` 后，`KB-062` 标题恢复为 `关于 Super Souper 门店营业时间调整的通知`，在 `R03` 中的排名从第 2 名直接升到第 1 名。
+- **根因**：
+  1. `starter/kbqa/loader.py` 第 13 行（初始提交 `3af4d5c`）：`SUPPORTED_SUFFIXES = {".md", ".markdown"}`，把 `.txt`、`.html`、`.htm` 全部在循环入口过滤掉了。
+  2. `starter/kbqa/loader.py` 第 205–217 行：`_title_from_body()` 在遇到首个普通非空行即返回，未优先扫描显式 `标题：` / `Subject:` 行。
+- **修复**：
+  commit `ca58ce5`（将 `SUPPORTED_SUFFIXES` 补齐为 `{".md", ".markdown", ".txt", ".html", ".htm"}`，`decode_bytes` 优先用 `utf-8-sig` 兼容 BOM 再回退 `gb18030`，并修正 `_title_from_body()`）。
+- **回归测试**：
+  `tests/test_regressions.py::test_loader_supports_md_txt_gbk_and_html`
+  - 修复前运行确实为红：
+    ```text
+    tests/test_regressions.py::test_loader_supports_md_txt_gbk_and_html FAILED
+    >       assert set(by_id) == {"KB-001", "KB-061", "KB-062"}
+    E       AssertionError: assert {'KB-001'} == {'KB-001', 'KB-061', 'KB-062'}
+    ```
+  - 修复后转绿。评测总分由 `11.00` 升至 `13.00 / 22.00`（`N01` 健康检查 1/1 全绿，`R03` 转绿；但 `kb_chunks` 依然等于 `35`）。
+
+---
+
+## 问题 6：`build_index` 按 `doc_id` 构造字典覆盖切片，每篇文档只剩最后一块
+
+- **现象**：
+  - `rebuild` 日志显示：`索引完成：35 篇文档，35 个片段`——35 篇文档（包含 21 行大表格 `KB-040`、8 个议题的长纪要 `KB-029`）居然每篇只有 1 个切片！
+  - `R02`（“牛肉poke 含哪些过敏原”）搜不到 `KB-040`，`R08`（“现在单笔充值 500 送多少”）搜不到 `KB-011`，`R10`（“S04 为什么不卖吞拿鱼三明治了”）搜不到 `KB-029`。
+- **假设**：
+  - 先怀疑 `chunker.py` 没有生效或 `MAX_CHARS` 设得极大（**验证排除**：单独跑 `chunk_documents(docs)` 产出 `186` 个切片）。
+  - 进而检查 `index.py` 的 `build_index()`，发现把切片列表放进了以 `doc_id` 为键的字典里（**验证证实**）。
+- **验证**：
+  在单篇 15 行表格 + 尾部说明的文档上调用 `build_index()`，原本切出 5 个片段，索引里只剩下 `KB-040#5`（尾部说明），表格主体的 `#1`–`#4` 全部丢失。
+- **根因**：
+  `starter/kbqa/index.py` 第 161 行（初始提交 `3af4d5c`）：
+  ```python
+  chunks = list({chunk.doc_id: chunk for chunk in chunk_documents(documents)}.values())
+  ```
+  同 `doc_id` 的切片不断覆盖，只留下每篇文档的最后一块。
+- **修复**：
+  commit `cc70abd`（改为 `chunks = chunk_documents(documents)`，并递增 `INDEX_VERSION = "bm25-4"`）。
+- **回归测试**：
+  `tests/test_regressions.py::test_build_index_preserves_all_chunks_per_document`
+  - 修复前运行确实为红：
+    ```text
+    tests/test_regressions.py::test_build_index_preserves_all_chunks_per_document FAILED
+    >       assert len(chunks) >= 3
+    E       AssertionError: assert 1 >= 3
+    E        +  where 1 = len([Chunk(doc_id='KB-040', chunk_id='KB-040#5', ...)])
+    ```
+  - 修复后转绿。`kb_chunks` 从 `35` 变为 `186`，评测总分从 `13.00` 升至 `16.00 / 22.00`（带空格英文/数字词的 `R02`、`R08`、`R10` 转绿；但 6 道纯中文无空格查询 `R01`/`R04`/`R05`/`R11`/`R13`/`R15` 仍然全部失败）。
+
+---
+
+## 问题 7：分词器仅按空白切分，导致中文检索和别名匹配大面积失效
+
+- **现象**：
+  - 即使 35 篇文档、186 个切片全部正确入库，所有不含空格的纯中文查询（`R01` “外卖订单多久内可以申请退款”、`R04` “三文鱼那次断供供应商赔了多少钱”、`R05` “发票怎么开”、`R11` “冷萃乌龙茶首月的目标销量是多少”、`R13` “台风那天几点提前闭店”、`R15` “员工折扣几折，能不能和活动叠加”）全部返回一模一样的默认补齐列表 `["KB-001", "KB-003", "KB-020", "KB-021", "KB-023"]`。
+- **假设**：
+  - 连续中文没有空格，导致整个问句和整个中文段落被当成一个超长 token，BM25 倒排表完全零命中，只能走 `retriever.py` 的 0 分 `padded` 补齐逻辑。
+- **验证**：
+  - 查看 `starter/kbqa/tokenizer.py` 第 20–22 行，确认 `tokenize()` 只有 `return normalise(text).split()`。
+  - 同时交叉验证项目其余模块对分词契约的假设：
+    - `retriever.py:16`：`单字（“月”“日”“店”）在二元组的世界里基本是噪声，降权但不丢弃`（`SINGLE_CHAR_WEIGHT = 0.3`）；
+    - `aliases.py:78`：`0.6 而不是 0.5：“牛肉poke”与“Makai Poke”正好共享一个 poke，各占一半`（说明 `牛肉poke` 切出 `["牛肉", "poke"]` 2 个词，而非带单字的 4 个词）；
+    - `docfacts.py:73,290`：明确提到含虚字的二元组（“在充”“么开”）以及“单个汉字在二元组索引里本来就不会出现”。
+  - 对比实验“全单字+二元组” vs “连续汉字二元组+孤立单字+ASCII 字母数字词”，两者在公开 15 题检索上都达到 `15/15` 全通过，而后者完全契合上述三处既有设计。
+- **根因**：
+  `starter/kbqa/tokenizer.py` 第 20–22 行（初始提交 `3af4d5c`）：仅用 `.split()` 按空白分词，未对中文做字符二元组切分，也未剥离标点。
+- **修复**：
+  commit `6516700`（用正则 `[a-z0-9]+|[\u4e00-\u9fff]+` 提取英文数字词与连续中文片段，连续中文长度 ≥ 2 切二元组、孤立单字保留，并递增 `TOKENIZER_VERSION = "tokenizer-3"`；同时在 `retriever.py` 补两处防御兜底：无生效日但显式 `已废止` 的被取代文档默认过滤、以及文本被 `sanitize` 清空时回退标题/编号不返空串）。
+- **回归测试**：
+  - `tests/test_regressions.py::test_tokenize_chinese_bigrams_and_ascii_tokens`
+  - `tests/test_regressions.py::test_retriever_handles_chinese_cross_lingual_version_and_top_k`
+  - 修复前运行确实为红：
+    ```text
+    FAILED tests/test_regressions.py::test_tokenize_chinese_bigrams_and_ascii_tokens
+    E       AssertionError: assert ['外卖订单退款'] == ['外卖', '卖订', '订单', '单退', '退款']
+
+    FAILED tests/test_regressions.py::test_retriever_handles_chinese_cross_lingual_version_and_top_k
+    >       assert r_refund.hits[0].doc_id == "KB-013"
+    E       AssertionError: assert 'KB-003' == 'KB-013'
+    ```
+  - 修复后单独跑回归测试全绿，公开评测跃升至 **22.00 / 22.00（100.0%）**（指标 6/6、检索 15/15、健康检查 1/1，检索 13/15 命中 Rank #1）。
+
+---
+
+## 问题 8：自带测试夹具全局 monkeypatch `Retriever.search`，既掩盖故障又污染测试会话
+
+- **现象**：
+  - 问题 7 修复后，单独跑 `pytest tests/test_regressions.py` 9/9 全绿，但一起跑 `pytest tests` 时 `test_retriever_handles_chinese_cross_lingual_version_and_top_k` 居然失败，返回了只有 1 条固定 `score=42.0` 的 `KB-013#1`！
+  - 这也解释了为什么交接文档里 `make test` 一直全绿、却没拦住任何一处检索故障。
+- **假设**：
+  - `tests/conftest.py` 里的 `session` 级 `client` fixture 直接改写了 `Retriever.search` 类方法且未恢复，导致 `test_api.py` 跑完后，同进程里后续测试的真实 `Retriever` 全部变成假桩。
+- **验证**：
+  运行 `pytest tests -v` 抓到的失败输出直接印证：
+  ```text
+  tests/test_regressions.py::test_retriever_handles_chinese_cross_lingual_version_and_top_k FAILED
+  >       assert len(r_refund.hits) == 5
+  E       AssertionError: assert 1 == 5
+  E        +  where 1 = len([Hit(doc_id='KB-013', chunk_id='KB-013#1', score=42.0, text='退款政策 v2 > 三、时限：外卖订单在订单送达后 24 小时内可以申请退款。', ...)])
+  ```
+- **根因**：
+  `starter/tests/conftest.py` 第 32–50 行（初始提交 `3af4d5c`）：在类级别永久执行 `retriever_module.Retriever.search = fake_search`。
+- **修复**：
+  commit `ceee6cb`（移除 `fake_search` 覆盖，让 `client` fixture 在隔离临时 `VAR_DIR` 下跑真实服务并在 teardown 关闭连接；同时补充 `test_rebuild_cli_switches_data_and_kb_cleanly` 端到端验证切换两套 `DATA_DIR`/`KB_DIR` 后重建与四个接口的正确性）。
+- **回归测试**：
+  `pytest tests -v`（27/27 全绿，耗时 1.5s），包含原有 17 条冒烟测试与 10 条新增回归测试。
+
+---
+
+## 设计取舍与边界拍板
+
+1. **索引缓存存放位置与数据变更感知**：将索引缓存从仓库追踪的 `starter/.cache/index.json` 迁到 `VAR_DIR/index.json`，避免克隆后带脏缓存或 `make rebuild` 污染 Git 工作区；同时为 `clean.db` 记录源库 SHA-256 指纹，保证既支持显式 `make rebuild` 强制重建，也能在仅替换 `DATA_DIR`/`KB_DIR` 启动时自动刷新。
+2. **回归测试与具体数据解耦**：`starter/tests/test_regressions.py` 中的所有回归测试均采用隔离 `tmp_path` 合成数据与合成文档，不写死第一轮的任何统计数字或具体文档内容，确保第二轮替换 `data/` 和 `knowledge_base/` 后 `make test` 依然全绿。
+3. **不修改禁止目录与不新增依赖**：全程未修改 `eval/`、`data/`、`knowledge_base/` 内任何文件，也未向 `requirements.txt` 引入任何额外第三方依赖（如 `jieba`），保持与 Python 3.12+ 标准库和原有轻量依赖完全兼容。
+
+---
+
+## AI 用法
+
+本次调试全程使用 **Antigravity（Gemini 编程助手）** 辅助读代码、编写实验脚本、运行评测和整理回归测试。以下是过程中 AI 给出过不够准确或有隐患的方案，以及我是如何通过实验与源码核对发现并修正的：
+
+1. **分词实现初版偏离了代码库既有契约**：
+   - AI 最初给出的中文分词方案是“同时输出汉字单字（unigrams）+ 汉字二元组（bigrams）”，并在公开 15 题上跑通了 15/15。
+   - 但我在复核 `aliases.py`、`retriever.py`、`docfacts.py` 源码时发现三处明确冲突：`aliases.py:78` 注释写明 `牛肉poke` 与 `Makai Poke` 共享 `poke` “各占一半（0.5 < 0.6）”，加单字会让 `牛肉poke` 变成 4 个 token（占比降为 0.25）；`docfacts.py:290` 也明确假设单字不会出现在二元组索引里。于是做对照实验对比两种方案，最终改为“连续中文切二元组 + 孤立单字保留 + ASCII 字母数字词”，同时保证了 15/15 通过率与上下游模块完全一致。
+2. **第一版检索回归测试断言过松，未能真正校验失败原因**：
+   - 在写 `test_retriever_handles_chinese_cross_lingual_version_and_top_k` 时，AI 初版在仅 5 篇允许文档的夹具上只断言了 `"KB-013" in got_refund` 和 `"KB-022" in ...`。
+   - 修复前运行测试时，发现这几条断言居然“没挂”，追查发现是因为只有 5 篇文档，分词坏着时靠 0 分 padding 也会把全部 5 篇凑进来。随后立即把断言收紧为“首位命中 + `score > 0`”，确保它在未修分词前确实变红。
+3. **测试复现暴露了未预料到的环境与夹具隐患**：
+   - AI 编写 `test_health_kb_docs_counts_indexed_docs_not_all_files` 时直接对已初始化的 `Service` 再次调用 `rebuild(only_if_missing=False)`，在 Windows 实测立刻撞出 `PermissionError: [WinError 32]`（SQLite 句柄未关闭），借此顺手修补了 `Service.rebuild()` 重复重建的资源释放。
+   - 单独跑新测试通过后，全量跑 `pytest tests` 立刻翻红，才实证了 `conftest.py` 类级覆盖 `Retriever.search` 的跨测试污染问题，而不是只靠单文件运行就草率收工。

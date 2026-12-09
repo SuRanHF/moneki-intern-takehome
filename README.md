@@ -1,155 +1,102 @@
-# Moneki.ai 全栈开发实习生（AI 产品）：实操小任务
+# Moneki.ai 全栈开发实习生实操任务（第一轮已完成）
 
-## 时间
+一家 5 门店连锁餐饮品牌的经营指标查询与知识库检索服务（Python / FastAPI / SQLite / 纯标准库 BM25），不依赖大模型与 API Key，不修改 `data/`、`knowledge_base/`、`eval/` 目录。
 
-任务分两轮。
+第一轮排查并修复了数据清洗、指标口径、健康检查、索引缓存、多格式加载、分块索引、中文分词以及测试夹具中的全部根因问题，公开评测得分从初始 **7.00 / 22.00（31.8%）** 提升至 **22.00 / 22.00（100.0%）**。详细排障过程、逐次提交与回归测试见 [DEBUG_LOG.md](DEBUG_LOG.md)。
 
-- 第一轮 **48 小时**，从收到本作业包起算。
-- 第二轮 **24 小时**，从收到我们的反馈起算。
+---
 
-两轮的截止时间都以我们发给你的消息里写明的时间（北京时间）为准。
-到点交，做到哪算哪；我们以截止前的最后一个提交为准。
+## 快速启动（干净环境）
 
-## 背景
+需要 **Python 3.12+**（已在 Python 3.12 语法编译与 Python 3.14 运行环境下验证，依赖仅 `fastapi`、`uvicorn`、`httpx`、`pytest`）。
 
-这份作业是一个模拟场景：一家有 5 家门店的连锁餐饮品牌，下文的“公司”都指它。
-公司的运营每天要查两类东西：数字是多少（查数据库），以及按规定该怎么办（查公司文档）。
+### Linux / macOS（使用 Makefile）
 
-你接手的是前同事留下的一个 Python 服务。
-它能启动，自带的测试也是绿的，但运营的反馈是“该搜到的文档搜不到，数字也对不上”。
-你的任务是找出原因并修好它。
-
-系统的“今天”固定为 2026-09-01，所有“现在”“最近”都以这一天为准。
-
-## 范围
-
-只看四个接口，定义见 `docs/API_CONTRACT.md`：
-
-- `GET /api/health`
-- `GET /api/metrics/summary`
-- `GET /api/metrics/daily`
-- `POST /api/retrieve`
-
-这次不需要大模型，不需要任何 Key，也不需要做前端。
-服务里还有别的接口，不在这次范围内，不用管。
-
-## 你拿到了什么
-
-| 目录 | 内容 |
-|---|---|
-| `data/` | POS 导出的数据库 `pos.db`（SQLite），以及同内容的 `sales.csv`、`stores.csv`、`products.csv` |
-| `knowledge_base/` | 公司内部文档：口径手册、制度、通知、门店档案、店长周报、参考表，格式有 `.md`、`.txt`、`.html` |
-| `starter/` | 前同事留下的服务，附交接文档 |
-| `eval/` | 公开题库 `public_questions.jsonl` 和评测脚本 `run_eval.py` |
-| `docs/API_CONTRACT.md` | **必须遵守的 API 契约**，我们用同一个脚本评测所有人 |
-
-`sales` 表：
-
-| order_id | date | store_id | product_id | qty | amount | payment |
-|---|---|---|---|---|---|---|
-| 订单号 | 日期 | 门店外键 | 商品外键 | 数量 | 金额 | 支付方式 |
-
-`stores`：store_id / store_name / category / district。
-`products`：product_id / product_name / product_category / unit_price。
-
-数据按真实 POS 导出的样子生成，有重复、缺失、格式不一和脏外键。
-怎么清洗、营业额怎么算、退款算不算，公司有成文口径，就在知识库里。
-知识库也和真实情况一样：有过期的旧版本，有互相矛盾的说法，有估算的数字，不是每份文档都可信。
-
-## 开始之前：把服务和评测跑起来
-
-需要 Python 3.12，开两个终端。
-
-终端 A，从作业包根目录（也就是这份 README 所在的目录）开始：
+从仓库根目录开始：
 
 ```bash
 cd starter
-python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt   # 装了 uv 的，也可以用 make setup 代替这两行
-make rebuild                                  # 从 ../data 和 ../knowledge_base 生成清洗表和检索索引
-make run                                      # 服务起在 http://localhost:8000
+make setup          # 或: python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
+make rebuild        # 从 ../data 与 ../knowledge_base 重建 var/clean.db 和 var/index.json
+make run            # 启动服务，默认监听 http://127.0.0.1:8000
 ```
 
-终端 B，在作业包根目录：
+在另一个终端（仓库根目录）运行公开评测：
 
 ```bash
 python3 eval/run_eval.py --base-url http://localhost:8000 --questions eval/public_questions.jsonl
 ```
 
-第一次跑分很低是正常的。
-评测脚本只依赖 Python 标准库，更多用法见 `eval/README.md`。
+### Windows（PowerShell）
 
-## 第一轮：找出原因并修好
+```powershell
+cd starter
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\python -m kbqa.rebuild
+.\.venv\Scripts\python -m uvicorn kbqa.server:app --host 127.0.0.1 --port 8000
+```
 
-1. 先跑一遍公开评测，记下初始得分。
-2. 找出它答错的根因并修好。
-   问题不止一处，而且会互相遮挡：修掉一处之后分数可能纹丝不动，因为下一处还坏着。
-3. 写 `DEBUG_LOG.md`，每个问题一条，格式如下：
+在另一个终端（仓库根目录）运行公开评测：
 
-   | 项 | 写什么 |
-   |---|---|
-   | 现象 | 你是怎么注意到的（哪道题、哪个输出、哪条日志） |
-   | 假设 | 你当时的猜测，包括猜错后排除掉的 |
-   | 验证 | 你做了什么实验来证实或排除，贴关键输出 |
-   | 根因 | 具体到文件和行 |
-   | 修复 | 对应的 commit |
-   | 回归测试 | 测试名，以及它在修复前确实是红的证据 |
+```powershell
+python eval/run_eval.py --base-url http://127.0.0.1:8000 --questions eval/public_questions.jsonl
+```
 
-4. 在 `DEBUG_LOG.md` 末尾加一节“AI 用法”：用了哪些工具；AI 给过你哪些错误的诊断或错误的修复，你是怎么发现的。
-   没用 AI 的，写明没用即可。
+---
 
-你可以在 starter 上直接改，也可以用别的技术栈重写。
-即使重写，对 starter 里这些问题的根因分析仍然要交。
+## 替换数据与知识库后的重建命令
 
-## 第二轮：根据反馈改进
+替换仓库根目录下的 `data/` 与 `knowledge_base/` 后，在 `starter/` 目录执行：
 
-第一轮截止后，我们会把你的服务接到另一份数据和知识库上（结构相同，数字不同，文档有增有改），用另一套题跑一遍。
-然后把评测报告、那份数据、那份知识库和那套题一起发给你。
+```bash
+make rebuild
+# 或显式指定外部目录：
+make rebuild DATA_DIR=/path/to/data KB_DIR=/path/to/knowledge_base
+# 不使用 make 时：
+python -m kbqa.rebuild
+```
 
-收到后你有 24 小时：
+说明：
+- 重建命令会强制从 `DATA_DIR/pos.db` 生成 `VAR_DIR/clean.db`（清洗表），并从 `KB_DIR` 生成 `VAR_DIR/index.json`（BM25 检索索引）。
+- 索引缓存键包含组件版本号、支持后缀以及 `KB_DIR` 下全部文件的相对路径与内容 SHA-256；清洗表也记录了源库 `pos.db` 的 SHA-256 指纹。即使替换数据/知识库后直接重启服务，服务也能自动感知变更并刷新产物。
+- 支持通过 `DATA_DIR`、`KB_DIR`、`VAR_DIR`、`PORT` 环境变量覆盖默认配置，不依赖任何绝对路径。
 
-1. 根据报告继续改进。
-2. 写 `LEARNING.md`，一页以内，回答三个问题：
-   - 做这个任务之前你不会、现在会了的是什么，你是怎么学会的。
-   - 第一轮里你哪个判断是错的，后来是怎么发现的。
-   - 如果再给你一周，你会接着做什么，为什么。
+---
 
-这一页请用你自己的话写，写具体的事。
+## 运行测试
 
-## 硬性要求
+```bash
+cd starter
+make test           # 或: python -m pytest tests -q
+```
 
-- **不要修改 `eval/`、`data/`、`knowledge_base/` 里的任何文件**。
-  评测时我们会把这三个目录换成自己的版本。
-- **不要把题目的答案、数字或文档内容写死在代码里**。
-  换了数据和知识库之后，执行你的重建命令，服务应当照常工作。
-- **按过程分次提交**。
-  只有一个提交的仓库不看。
-- 需求有模糊的地方，自己拍板，把假设和理由写进 `DEBUG_LOG.md` 或 README，然后继续往下做。
+测试套件包含原有 17 个接口冒烟测试（已移除 `conftest.py` 中的假检索 monkeypatch，走真实检索链路）与 `tests/test_regressions.py` 中的 10 个隔离回归测试（全部使用临时夹具，不依赖特定一份 `data/` 或 `knowledge_base/`）。
 
-## 提交什么
+---
 
-1. 代码托管在 GitHub，完成后把仓库链接发给我们。
-   默认 public；如果你希望 private，先告诉我们。
-2. 仓库根目录的 `README.md`：跑起来的步骤，包含重建命令。
-3. 仓库根目录的 `DEBUG_LOG.md`（第一轮）。
-4. 仓库根目录的 `LEARNING.md`（第二轮）。
+## 接口范围（遵守 `docs/API_CONTRACT.md`）
 
-## 我们怎么看
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/health` | 返回服务状态、实际入库文档数 `kb_docs`、切片数 `kb_chunks`、清洗后有效行数 `valid_sales_rows` |
+| `GET` | `/api/metrics/summary` | 按 `KB-001` v3 口径返回净营业额、退款金额、有效订单数、客单价、销量 |
+| `GET` | `/api/metrics/daily` | 返回闭区间内逐日净营业额、有效订单数、客单价（无数据日期补 `0` / `null`） |
+| `POST` | `/api/retrieve` | 纯检索接口，返回按相关性降序排列且恰好 `top_k` 条的切片结果 |
 
-- 我们按你的 README 在干净环境里把服务跑起来，用评测脚本打分。
-  分数只是门槛，不是排名。
-- 我们更看重三件事：你怎么定位问题，你怎么确认修好了，你从反馈里学到了什么。
-- 题目之外你觉得该做的事，做了就写进 README，我们会看。
-- 可以使用任何 AI 编程工具，这也是我们团队日常的开发方式。
-  用 AI 不减分；说不清哪些是自己的判断才减分。
+系统的“今天”按契约固定为 `2026-09-01`（`starter/kbqa/config.py`）。
 
-## 线上面试
+---
 
-两轮都完成后，我们会邀请一部分同学参加 30 分钟的线上面试，屏幕共享，用你自己的作品。
-不考八股。
-内容是讲你自己的调试过程、现场学一样新东西并用上、现场定位一个小问题。
-现场同样可以用 AI 工具。
+## 第一轮修复摘要（含题目之外的工程改进）
 
-## 最后
+详见 [DEBUG_LOG.md](DEBUG_LOG.md)，主要提交如下：
 
-不要默认任何人说的都是对的，包括前同事的交接文档。
+1. `5728091` `fix(cleaning)`: 修正去重键为规范化后的全部 7 个字段，保留合法多行订单与退款行；加固非字符串字段与 `ROUND_HALF_UP` 处理。
+2. `522c871` `fix(metrics)`: 将 `query_metrics` 对齐到 `KB-001` v3 口径（计入退款、退款额取绝对值、有效订单数按正向 `order_id` 去重、销量扣除退款）。
+3. `22d09e7` `fix(health)`: `/api/health` 的 `kb_docs` 改为返回实际入库文档数 `len(self.index.docs_meta)`；修复重复 `Service.rebuild()` 未释放 SQLite 句柄的问题。
+4. `a08f512` `fix(index)`: `content_key` 对 `KB_DIR` 文件路径与内容做哈希；`rebuild.py` 强制重建；将索引缓存迁至 `VAR_DIR/index.json` 并移除仓库中过期的 `.cache/index.json`；为 `clean.db` 增加源库 SHA-256 指纹自动失效机制。
+5. `ca58ce5` `fix(loader)`: 补齐 `.txt`/`.html`/`.htm` 后缀支持（含 UTF-8 BOM 与 GB18030 解码），并优先识别 OA 导出文档的 `标题：` 行。
+6. `cc70abd` `fix(index)`: 移除 `build_index` 按 `doc_id` 覆盖切片的逻辑，保留文档全部切片。
+7. `6516700` `fix(tokenizer)`: 实现中文字符二元组（保留孤立单字）+ ASCII 字母数字分词；补充 `retriever.py` 对已废止文档与清洗后空文本的防御兜底。
+8. `ceee6cb` `test`: 移除 `tests/conftest.py` 对 `Retriever.search` 的全局假桩覆盖，并新增切换数据集重建的端到端回归测试。

@@ -9,6 +9,7 @@ from pathlib import Path
 from kbqa.cleaning import build_clean_db, clean_rows
 from kbqa.config import Settings
 from kbqa.index import content_key, load_index
+from kbqa.loader import load_knowledge_base
 from kbqa.service import Service
 from kbqa.tools import DataTools
 
@@ -215,3 +216,38 @@ def test_content_key_depends_on_kb_files(tmp_path: Path):
     (kb_a / "KB-001_a.md").write_text("# A\nhello", encoding="utf-8")
     (kb_b / "KB-001_a.md").write_text("# A\nworld", encoding="utf-8")
     assert content_key(kb_a) != content_key(kb_b)
+
+
+def test_loader_supports_md_txt_gbk_and_html(tmp_path: Path):
+    """知识库同时包含 .md、UTF-8/GBK .txt、.html 文档，均应正常加载并跳过非 KB 文件。"""
+    (tmp_path / "README.md").write_text("# 说明\n无编号", encoding="utf-8")
+    (tmp_path / "KB-001_手册.md").write_text(
+        "---\ndoc_id: KB-001\ntitle: 手册\n---\n\n正文内容", encoding="utf-8"
+    )
+    oa_text = (
+        "====================================\n"
+        "  合味餐饮 OA 导出文件\n"
+        "====================================\n\n"
+        "标题：关于门店营业时间调整的通知\n\n"
+        "自 2026 年 8 月 15 日起，周五延长营业至 23:00。\n"
+    )
+    (tmp_path / "KB-062_营业时间调整.txt").write_bytes(oa_text.encode("gb18030"))
+    html_text = (
+        "<!DOCTYPE html><html><head><title>常见问题 FAQ - 合味</title>"
+        "<style>body{color:#000}</style><script>var secret='ignore';</script></head>"
+        "<body><nav><a href='/'>首页</a></nav>"
+        "<main><h2>怎么开发票？</h2><p>在小程序里自助开具电子发票。</p></main>"
+        "<footer>页脚信息</footer></body></html>"
+    )
+    (tmp_path / "KB-061_FAQ.html").write_text(html_text, encoding="utf-8")
+
+    docs, warnings = load_knowledge_base(tmp_path)
+    by_id = {doc.doc_id: doc for doc in docs}
+
+    assert set(by_id) == {"KB-001", "KB-061", "KB-062"}
+    assert by_id["KB-062"].title == "关于门店营业时间调整的通知"
+    assert "23:00" in by_id["KB-062"].text
+    assert by_id["KB-062"].effective_from == date(2026, 8, 15)
+    assert "自助开具电子发票" in by_id["KB-061"].text
+    assert "secret" not in by_id["KB-061"].text
+    assert any("README.md" in w for w in warnings)

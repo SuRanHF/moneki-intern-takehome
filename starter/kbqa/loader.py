@@ -10,7 +10,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional
 
-SUPPORTED_SUFFIXES = {".md", ".markdown"}
+SUPPORTED_SUFFIXES = {".md", ".markdown", ".txt", ".html", ".htm"}
 
 #: 文件名开头的编号就是 doc_id，与文件格式无关（契约 §0）。
 _DOC_ID = re.compile(r"^(KB-\d+)")
@@ -127,8 +127,8 @@ class _VisibleText(HTMLParser):
 
 
 def decode_bytes(raw: bytes, path: Path, warnings: list[str]) -> str:
-    """先试 UTF-8，失败再试 GB18030（T6：KB-062 是 GBK 导出）。"""
-    for encoding in ("utf-8", "gb18030"):
+    """先试 UTF-8（兼容 BOM），失败再试 GB18030（T6：KB-062 是 GBK 导出）。"""
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
@@ -203,16 +203,19 @@ def _effective_from_body(text: str) -> Optional[date]:
 
 
 def _title_from_body(text: str, fallback: str) -> str:
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for line in lines[:30]:
+        stripped = line.strip().lstrip("#").strip()
+        if stripped.startswith("Subject:"):
+            return stripped.split(":", 1)[1].strip()
+        if stripped.startswith("标题：") or stripped.startswith("标题:"):
+            return stripped.split("：", 1)[-1].split(":", 1)[-1].strip()
+    for line in lines:
         stripped = line.strip().lstrip("#").strip()
         if not stripped or set(stripped) <= set("=-*_ "):
             continue
         if stripped.startswith(("From:", "To:", "Cc:", "Date:")):
             continue
-        if stripped.startswith("Subject:"):
-            return stripped.split(":", 1)[1].strip()
-        if stripped.startswith("标题：") or stripped.startswith("标题:"):
-            return stripped.split("：", 1)[-1].split(":", 1)[-1].strip()
         return stripped[:80]
     return fallback
 

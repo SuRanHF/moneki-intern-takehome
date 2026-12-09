@@ -2,7 +2,36 @@
 
 from __future__ import annotations
 
-from kbqa.cleaning import clean_rows
+import sqlite3
+from pathlib import Path
+
+from kbqa.cleaning import build_clean_db, clean_rows
+from kbqa.tools import DataTools
+
+
+def _make_source_db(path: Path, sales_rows: list[tuple]) -> Path:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE stores (store_id TEXT, store_name TEXT, category TEXT, district TEXT);
+            CREATE TABLE products (product_id TEXT, product_name TEXT, product_category TEXT, unit_price REAL);
+            CREATE TABLE sales (order_id TEXT, date TEXT, store_id TEXT, product_id TEXT, qty TEXT, amount TEXT, payment TEXT);
+            """
+        )
+        conn.executemany(
+            "INSERT INTO stores VALUES (?,?,?,?)",
+            [("S01", "Store One", "拉面", "徐汇"), ("S02", "Store Two", "轻食", "静安")],
+        )
+        conn.executemany(
+            "INSERT INTO products VALUES (?,?,?,?)",
+            [("P01", "拉面", "主食", 32.0), ("P02", "小菜", "配菜", 10.0)],
+        )
+        conn.executemany("INSERT INTO sales VALUES (?,?,?,?,?,?,?)", sales_rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return path
 
 
 def test_clean_rows_deduplicates_by_all_seven_fields():
@@ -57,3 +86,46 @@ def test_clean_rows_deduplicates_by_all_seven_fields():
     assert report.kept_sales_rows == 2
     assert report.kept_refund_rows == 1
     assert len(kept) == 3
+
+
+def test_query_metrics_follows_kb001_v3(tmp_path: Path):
+    """KB-001 §4：净营业额含退款、退款金额取绝对值、有效订单数按正向去重 order_id、销量扣退款、空区间 aov=None。"""
+    src = _make_source_db(
+        tmp_path / "pos.db",
+        [
+            # ORD001 点了 2 个商品（多行订单 -> 有效订单数仍为 1）
+            ("ORD001", "2026-06-01", "S01", "P01", "1", "32.00", "微信"),
+            ("ORD001", "2026-06-01", "S01", "P02", "2", "20.00", "微信"),
+            # ORD002 买 1 份，随后次日退款（按退款行自己日期归属）
+            ("ORD002", "2026-06-01", "S01", "P01", "1", "32.00", "支付宝"),
+            ("ORD002", "2026-06-02", "S01", "P01", "1", "-32.00", "支付宝"),
+        ],
+    )
+    clean_db = tmp_path / "clean.db"
+    build_clean_db(src, clean_db)
+    tools = DataTools(clean_db)
+    try:
+        summary = tools.query_metrics("2026-06-01", "2026-06-02", store_id="s01 ")
+        assert summary["net_revenue"] == 52.0
+        assert summary["refund_amount"] == 32.0
+        assert summary["orders"] == 2
+        assert summary["aov"] == 26.0
+        assert summary["qty"] == 3
+
+        # 退款按退款行自身日期归属：6 月 2 日仅有退款行
+        refund_only = tools.query_metrics("2026-06-02", "2026-06-02", store_id="S01")
+        assert refund_only["net_revenue"] == -32.0
+        assert refund_only["refund_amount"] == 32.0
+        assert refund_only["orders"] == 0
+        assert refund_only["aov"] is None
+        assert refund_only["qty"] == -1
+
+        # 无数据区间
+        empty = tools.query_metrics("2026-09-01", "2026-09-30")
+        assert empty["net_revenue"] == 0.0
+        assert empty["refund_amount"] == 0.0
+        assert empty["orders"] == 0
+        assert empty["aov"] is None
+        assert empty["qty"] == 0
+    finally:
+        tools.close()

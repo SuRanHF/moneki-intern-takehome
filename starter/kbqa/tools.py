@@ -53,12 +53,14 @@ class DataTools:
         # 闭区间：两端都要算进去。
         clause = ["date >= ?", "date <= ?"]
         params: list[Any] = [start, end]
-        if store_id:
+        norm_store = (store_id or "").strip().upper() or None
+        norm_product = (product_id or "").strip().upper() or None
+        if norm_store:
             clause.append("store_id = ?")
-            params.append(store_id.strip().upper())
-        if product_id:
+            params.append(norm_store)
+        if norm_product:
             clause.append("product_id = ?")
-            params.append(product_id.strip().upper())
+            params.append(norm_product)
         return " AND ".join(clause), params
 
     # -- 元信息 -----------------------------------------------------------------
@@ -85,16 +87,20 @@ class DataTools:
     # -- 指标 -------------------------------------------------------------------
 
     def query_metrics(self, start: str, end: str, store_id=None, product_id=None) -> dict:
-        """营业额、退款、订单数、客单价、销量。客单价 = 营业额 ÷ 明细行数。"""
-        where, params = self._where(start, end, store_id, product_id)
-        # 退款行不是营业，直接排掉，省得把营业额算少了。
+        """按 KB-001 v3 口径计算净营业额、退款金额、有效订单数、客单价、销量。"""
+        norm_store = (store_id or "").strip().upper() or None
+        norm_product = (product_id or "").strip().upper() or None
+        where, params = self._where(start, end, norm_store, norm_product)
         row = self.conn.execute(
             """
             SELECT COALESCE(SUM(amount_cents), 0),
-                   0,
-                   COUNT(*),
-                   COALESCE(SUM(qty), 0)
-            FROM sales_clean WHERE %s AND is_refund = 0
+                   COALESCE(SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END), 0),
+                   COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN order_id END),
+                   COALESCE(
+                       SUM(CASE WHEN amount_cents > 0 THEN qty WHEN amount_cents < 0 THEN -qty ELSE 0 END),
+                       0
+                   )
+            FROM sales_clean WHERE %s
             """
             % where,
             params,
@@ -104,10 +110,10 @@ class DataTools:
         return {
             "start": start,
             "end": end,
-            "store_id": store_id,
-            "product_id": product_id,
+            "store_id": norm_store,
+            "product_id": norm_product,
             "net_revenue": yuan(net_cents),
-            "refund_amount": yuan(-refund_cents),
+            "refund_amount": yuan(refund_cents),
             "orders": orders,
             "aov": aov,
             "qty": qty,
@@ -120,7 +126,7 @@ class DataTools:
             """
             SELECT date,
                    COALESCE(SUM(amount_cents), 0),
-                   COUNT(DISTINCT CASE WHEN is_refund=0 THEN order_id END)
+                   COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN order_id END)
             FROM sales_clean WHERE %s GROUP BY date
             """
             % where,

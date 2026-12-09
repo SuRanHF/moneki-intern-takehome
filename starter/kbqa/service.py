@@ -37,6 +37,8 @@ class Service:
 
     def rebuild(self, only_if_missing: bool = False) -> None:
         settings = self.settings
+        if getattr(self, "tools", None) is not None:
+            self.tools.close()
         if not only_if_missing or not settings.clean_db.exists():
             build_clean_db(settings.source_db, settings.clean_db)
         self.tools = DataTools(settings.clean_db)
@@ -67,7 +69,7 @@ class Service:
         return {
             "status": "ok",
             "llm_mode": self.settings.llm_mode,
-            "kb_docs": sum(1 for path in self.settings.kb_dir.rglob("*") if path.is_file()),
+            "kb_docs": len(self.index.docs_meta),
             "kb_chunks": len(self.index.chunks),
             "valid_sales_rows": self.tools.valid_sales_rows(),
             "today": self.settings.today.isoformat(),

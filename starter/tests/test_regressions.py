@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import date
 import sqlite3
 from pathlib import Path
 
 from kbqa.cleaning import build_clean_db, clean_rows
+from kbqa.config import Settings
+from kbqa.service import Service
 from kbqa.tools import DataTools
 
 
@@ -129,3 +132,44 @@ def test_query_metrics_follows_kb001_v3(tmp_path: Path):
         assert empty["qty"] == 0
     finally:
         tools.close()
+
+
+def _make_settings(data_dir: Path, kb_dir: Path, var_dir: Path) -> Settings:
+    return Settings(
+        data_dir=data_dir,
+        kb_dir=kb_dir,
+        var_dir=var_dir,
+        today=date(2026, 9, 1),
+        llm_base_url="",
+        llm_api_key="",
+        llm_model="",
+        llm_timeout=120.0,
+        chat_budget=150.0,
+    )
+
+
+def test_health_kb_docs_counts_indexed_docs_not_all_files(tmp_path: Path):
+    """契约 §1：kb_docs 必须是实际进入索引的文档数，不数 README.md 等非 KB 文件。"""
+    data_dir = tmp_path / "data"
+    kb_dir = tmp_path / "kb"
+    var_dir = tmp_path / "var"
+    data_dir.mkdir()
+    kb_dir.mkdir()
+    _make_source_db(
+        data_dir / "pos.db",
+        [("ORD001", "2026-06-01", "S01", "P01", "1", "32.00", "微信")],
+    )
+    (kb_dir / "README.md").write_text("# 目录说明\n不是知识库文档", encoding="utf-8")
+    (kb_dir / "notes.md").write_text("无编号备注文件", encoding="utf-8")
+    (kb_dir / "KB-001_测试手册.md").write_text("# 测试手册\n内容一", encoding="utf-8")
+    (kb_dir / "KB-002_测试制度.md").write_text("# 测试制度\n内容二", encoding="utf-8")
+
+    svc = Service(_make_settings(data_dir, kb_dir, var_dir))
+    svc.tools.close()
+    svc.rebuild(only_if_missing=False)
+    try:
+        health = svc.health()
+        assert health["kb_docs"] == 2
+        assert health["kb_docs"] == len(svc.index.docs_meta)
+    finally:
+        svc.tools.close()

@@ -13,7 +13,7 @@ from typing import Optional
 SUPPORTED_SUFFIXES = {".md", ".markdown", ".txt", ".html", ".htm"}
 
 #: 文件名开头的编号就是 doc_id，与文件格式无关（契约 §0）。
-_DOC_ID = re.compile(r"^(KB-\d+)")
+_DOC_ID = re.compile(r"^(KB-\d+)", re.I)
 _FRONT_MATTER = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
 _STORE_CODE = re.compile(r"\bS\d{2}\b")
 
@@ -240,9 +240,15 @@ def load_document(path: Path) -> Optional[Document]:
         meta = {"title": html_title.split("-")[0].strip() or html_title}
 
     match = _DOC_ID.match(path.name)
-    doc_id = str(meta.get("doc_id") or (match.group(1) if match else "")).strip()
-    if not doc_id:
+    if not match:
         return None
+    doc_id = match.group(1).upper()
+    front_doc_id = str(meta.get("doc_id") or "").strip()
+    if front_doc_id and front_doc_id.upper() != doc_id:
+        warnings.append(
+            "%s：文件头 doc_id=%s 与文件名编号 %s 不一致，按契约以文件名编号为准"
+            % (path.name, front_doc_id, doc_id)
+        )
 
     declared = meta.get("stores")
     stores = declared or _sorted_unique(_STORE_CODE.findall(text))
@@ -258,7 +264,9 @@ def load_document(path: Path) -> Optional[Document]:
         doc_type=doc_type,
         status=str(meta.get("status") or "现行").strip(),
         effective_from=_as_date(meta.get("effective_from")) or _effective_from_body(text),
-        superseded_by=(str(meta.get("superseded_by")).strip() if meta.get("superseded_by") else None),
+        superseded_by=(
+            str(meta.get("superseded_by")).strip().upper() if meta.get("superseded_by") else None
+        ),
         stores=[s.upper() for s in stores],
         stores_explicit=bool(declared),
         updated_at=_as_date(meta.get("updated_at")),

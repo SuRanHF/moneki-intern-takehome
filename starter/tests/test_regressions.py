@@ -472,3 +472,32 @@ def test_zero_amount_rows_excluded_from_valid_sales_rows(tmp_path: Path):
         assert summary["qty"] == 0
     finally:
         svc.tools.close()
+
+
+def test_loader_uses_filename_doc_id_over_front_matter(tmp_path: Path):
+    """契约开头约定：doc_id 指知识库文件名开头的编号，文件头里写错 doc_id 时必须以文件名为准。"""
+    (tmp_path / "KB-074_设备巡检通知.md").write_text(
+        "---\ndoc_id: KB-047\ntitle: 设备巡检通知\nstatus: 现行\neffective_from: 2026-08-01\n---\n\n"
+        "# 设备巡检通知\n\n冷链巡检每周三下午三点统一执行。\n",
+        encoding="utf-8",
+    )
+    # 同时存在真正的 KB-047，不应因 KB-074 文件头笔误而产生 doc_id 冲突丢文档
+    (tmp_path / "KB-047_原有制度.md").write_text(
+        "---\ndoc_id: KB-047\ntitle: 原有制度\nstatus: 现行\neffective_from: 2026-05-01\n---\n\n"
+        "# 原有制度\n\n门店日常盘点流程。\n",
+        encoding="utf-8",
+    )
+    # 没有 KB 编号前缀的说明文件，即便正文/头里写了 doc_id 也不算知识库文档
+    (tmp_path / "notes.md").write_text(
+        "---\ndoc_id: KB-999\ntitle: 草稿\n---\n\n草稿内容。\n",
+        encoding="utf-8",
+    )
+
+    index = build_index(tmp_path)
+    assert set(index.docs_meta) == {"KB-047", "KB-074"}
+    assert any("KB-074" in w and "KB-047" in w for w in index.warnings)
+
+    retriever = Retriever(index, today=date(2026, 9, 1))
+    res = retriever.search("冷链巡检什么时候执行", top_k=2)
+    assert res.hits[0].doc_id == "KB-074"
+    assert res.hits[0].chunk_id.startswith("KB-074#")

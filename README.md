@@ -1,8 +1,9 @@
-# Moneki.ai 全栈开发实习生实操任务（第一轮已完成）
+# Moneki.ai 全栈开发实习生实操任务（两轮均已完成）
 
 一家 5 门店连锁餐饮品牌的经营指标查询与知识库检索服务（Python / FastAPI / SQLite / 纯标准库 BM25），不依赖大模型与 API Key，不修改 `data/`、`knowledge_base/`、`eval/` 目录。
 
-第一轮排查并修复了数据清洗、指标口径、健康检查、索引缓存、多格式加载、分块索引、中文分词以及测试夹具中的全部根因问题，公开评测得分从初始 **7.00 / 22.00（31.8%）** 提升至 **22.00 / 22.00（100.0%）**。详细排障过程、逐次提交与回归测试见 [DEBUG_LOG.md](DEBUG_LOG.md)。
+- **第一轮**：排查并修复了数据清洗、指标口径、健康检查、索引缓存、多格式加载、分块索引、中文分词以及测试夹具中的全部根因问题，公开评测得分从初始 **7.00 / 22.00（31.8%）** 提升至 **22.00 / 22.00（100.0%）**（复测 29/29）。
+- **第二轮**：针对第三份数据与变更知识库的 3 类进阶问题，逐类自构造隔离复现用例（先红后绿）并完成通用修复，不写死任何文档编号、日期或数字。详细排障过程见 [DEBUG_LOG.md](DEBUG_LOG.md)，学习总结见 [LEARNING.md](LEARNING.md)。
 
 ---
 
@@ -71,7 +72,7 @@ cd starter
 make test           # 或: python -m pytest tests -q
 ```
 
-测试套件包含原有 17 个接口冒烟测试（已移除 `conftest.py` 中的假检索 monkeypatch，走真实检索链路）与 `tests/test_regressions.py` 中的 11 个隔离回归测试（全部使用临时夹具，不依赖特定一份 `data/` 或 `knowledge_base/`）。
+测试套件包含原有 17 个接口冒烟测试（已移除 `conftest.py` 中的假检索 monkeypatch，走真实检索链路）与 `tests/test_regressions.py` 中的 15 个隔离回归测试（全部使用临时夹具，不依赖特定一份 `data/` 或 `knowledge_base/`）。
 
 ---
 
@@ -100,4 +101,12 @@ make test           # 或: python -m pytest tests -q
 6. `cc70abd` `fix(index)`: 移除 `build_index` 按 `doc_id` 覆盖切片的逻辑，保留文档全部切片。
 7. `6516700` `fix(tokenizer)`: 实现中文字符二元组（保留孤立单字）+ ASCII 字母数字分词；补充 `retriever.py` 对已废止文档与清洗后空文本的防御兜底。
 8. `ceee6cb` `test`: 移除 `tests/conftest.py` 对 `Retriever.search` 的全局假桩覆盖，并新增切换数据集重建的端到端回归测试。
-9. 边界加固（后续提交）：`server.py` 严格校验 `YYYY-MM-DD` 防止 Python 3.11+ 放行 `20260601` 导致字符串比较错位；`cleaning.py` 防御 `NaN`/`Infinity` 与非字符串/非整数输入。
+9. `26039da` `fix(validation)`: `server.py` 严格校验 `YYYY-MM-DD` 防止 Python 3.11+ 放行 `20260601` 导致字符串比较错位；`cleaning.py` 防御 `NaN`/`Infinity` 与非字符串/非整数输入。
+
+## 第二轮修复摘要
+
+详见 [DEBUG_LOG.md](DEBUG_LOG.md)（问题 9–11）与 [LEARNING.md](LEARNING.md)，主要提交如下：
+
+1. `05a69b0` `fix(cleaning)`: 依据 `KB-001` §4 与契约 §1，清洗阶段剔除 `amount == 0`（含 `0.00`、`¥0.00`、`0`）明细行，并在 `valid_sales_rows` 查询加 `amount_cents != 0` 双重防御。
+2. `2769712` `fix(loader)`: 依据契约开头约定，始终以知识库文件名 `KB-xxx` 前缀作为权威 `doc_id`，文件头 `doc_id` 不一致时记录告警而非覆盖。
+3. `281d315` `fix(retrieval)`: 依据 `knowledge_base/README.md` §2.4，`/api/retrieve` 接入 `parse_time` 按问句过去时间点/区间过滤；通过 `superseded_by` 连通分量排序推导多版本家族（兼容链式与星形取代）的生效区间，并清理纯时间虚词干扰。

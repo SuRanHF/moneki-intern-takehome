@@ -1,4 +1,4 @@
-# 调试记录（第一轮）
+# 调试记录（第一轮 + 第二轮）
 
 ## 总览：初始基线与逐层去遮挡进展
 
@@ -290,6 +290,124 @@ python3 eval/run_eval.py --base-url http://localhost:8000 --questions eval/publi
 
 ---
 
+## 第二轮调试记录
+
+第一轮公开 22/22、换数据复测 29/29 后，第二轮使用第三份数据与改动后的知识库评测（基础 34/34、进阶 3/8），反馈指出 3 类未通过的情形且不提供数据包。每一类均严格按“重读契约与口径手册 → 在隔离 `tmp_path` 自构造复现用例 → 确认修复前变红 → 定位根因并做通用修复（不写死任何编号/日期/数字）→ 回归转绿并全量复测”的流程处理。
+
+| 阶段 | Commit | 对应反馈情形 | 关键修复与验证结果 |
+|---|---|---|---|
+| 问题 9：金额为 0 的明细被计入 `valid_sales_rows` | `05a69b0` | 情形 1 | `cleaning.py` 剔除 `cents == 0` 并在 `tools.py` 双重防御；`pytest` 29/29 全绿 |
+| 问题 10：文件头 `doc_id` 覆盖文件名编号 | `2769712` | 情形 2 | `loader.py` 强制以文件名 `KB-xxx` 前缀为唯一权威 `doc_id` 并记录冲突告警；`pytest` 30/30 全绿 |
+| 问题 11：`/api/retrieve` 未按问句过去时间与版本家族生效日期过滤 | `281d315` | 情形 3 | `retriever.py` 接入 `parse_time` 并以连通分量计算多版本家族生效区间；`pytest` 32/32 全绿、公开 22/22 |
+
+---
+
+## 问题 9：金额为 0 的明细被保留在 `sales_clean`，误计入 `valid_sales_rows`
+
+- **现象**：
+  - 第二轮反馈：第三份数据中出现 `amount` 为 `0.00`、`¥0.00`、`0` 的明细行，服务把它们算进了 `GET /api/health` 的 `valid_sales_rows`。
+  - 对照依据：`KB-001` §4 明确定义销售行是 `amount > 0`、退款行是 `amount < 0`；`docs/API_CONTRACT.md` §1 明确说明 `valid_sales_rows` 是清洗后有效销售行与退款行的总数。
+- **假设**：
+  - `parse_amount()` 把 `0.00`、`¥0.00`、`0` 合法解析为 `cents = 0`，而 `clean_rows()` 后续并未排除 `cents == 0` 的行，直接写入了 `sales_clean`；同时 `DataTools.valid_sales_rows()` 直接 `SELECT COUNT(*) FROM sales_clean`，把 0 元行一起数进去了。
+- **验证（含自构造复现用例）**：
+  - 构造用例方法：在 `tests/test_regressions.py` 新增 `test_zero_amount_rows_excluded_from_valid_sales_rows`，用 `tmp_path` 建一份独立的迷你 SQLite `pos.db`，写入 1 笔正向销售（`50.00`）、1 笔退款（`-32.00`），再混入 4 笔金额为 0 的行（`"0.00"`、`"¥0.00"`、`"0"`、`"-0.00"`），用 `Service` 走完 `clean_rows → build_clean_db → health() / metrics_summary()` 全链路，断言 `valid_sales_rows == 2`。
+  - 修复前运行测试直接变红，精准复现：
+    ```text
+    tests/test_regressions.py::test_zero_amount_rows_excluded_from_valid_sales_rows FAILED
+    >       assert health["valid_sales_rows"] == 2
+    E       assert 6 == 2
+    ```
+- **根因**：
+  - `starter/kbqa/cleaning.py` 第 149–158 行（第一轮终版 `26039da`）：6 步清洗走完后把 `cents == 0` 的行原样 `kept.append(...)` 写入 `sales_clean`（甚至我在 `26039da` 里写 `assert parse_amount(0) == (0, "ok")` 时只关注了指标聚合 SQL 判断了 `> 0 / < 0`，忽略了 `valid_sales_rows` 的定义）。
+  - `starter/kbqa/tools.py` 第 73 行：`valid_sales_rows()` 未加 `WHERE amount_cents != 0` 保护。
+- **修复**：
+  - commit `05a69b0`：
+    - 在 `cleaning.py` 的 `CleaningReport` 增加 `note_zero_amount` 统计字段，在 `clean_rows()` 中剔除 `cents == 0` 的明细行（不计入销售行也不计入退款行），并将 `CLEANER_VERSION` 升至 `"cleaner-3"` 确保旧 `clean.db` 自动失效重建；
+    - 在 `tools.py` 的 `valid_sales_rows()` 改为 `SELECT COUNT(*) FROM sales_clean WHERE amount_cents != 0` 做双重防御；
+    - 同步调整 `test_parse_amount_and_qty_reject_non_finite_and_bad_dates` 注释说明 `parse_amount` 只做格式解析、业务口径过滤在 `clean_rows()` 完成。
+- **回归测试**：
+  - `tests/test_regressions.py::test_zero_amount_rows_excluded_from_valid_sales_rows` 修复后转绿（`pytest tests` 29/29 通过）；在公开数据集上重建确认 `note_zero_amount=0`、`valid_sales_rows=18168` 不变。
+
+---
+
+## 问题 10：文档加载优先采用文件头 `doc_id`，覆盖了文件名开头的真实编号
+
+- **现象**：
+  - 第二轮反馈：知识库新增一份文件名以 `KB-074` 开头的通知，但 YAML 文件头里笔误写成了 `doc_id: KB-047`；检索命中它时，服务返回了 `doc_id: "KB-047"` 而不是 `"KB-074"`。
+  - 对照依据：`docs/API_CONTRACT.md` 开头明确约定：“`doc_id` 指知识库文件名开头的编号，如 `KB-013`”。
+- **假设**：
+  - `loader.load_document()` 用 `meta.get("doc_id") or filename_prefix` 的顺序取值，只要 YAML 头里有 `doc_id` 就会覆盖文件名编号；更糟的是，如果知识库里原本就有真正的 `KB-047`，两篇文档会撞同一个 `doc_id` 互相覆盖；反过来一个不带 `KB-` 前缀的草稿文件如果在文件头写了 `doc_id`，还会被误收进知识库。
+- **验证（含自构造复现用例）**：
+  - 构造用例方法：在 `tests/test_regressions.py` 新增 `test_loader_uses_filename_doc_id_over_front_matter`，在隔离 `tmp_path` 里同时放 3 个文件：
+    1. `KB-074_设备巡检通知.md`（YAML 头故意写成 `doc_id: KB-047`）；
+    2. `KB-047_原有制度.md`（真正的 `KB-047`）；
+    3. `notes.md`（文件名无 `KB-` 前缀，YAML 头写了 `doc_id: KB-999`）。
+    调用 `build_index()` 和 `Retriever.search("冷链巡检什么时候执行")`，断言索引里只有 `{"KB-047", "KB-074"}` 且命中返回 `doc_id == "KB-074"`、`chunk_id` 以 `"KB-074#"` 开头。
+  - 修复前运行测试变红，且同时暴露了覆盖冲突与越界收录两个连带问题：
+    ```text
+    tests/test_regressions.py::test_loader_uses_filename_doc_id_over_front_matter FAILED
+    >       assert set(index.docs_meta) == {"KB-047", "KB-074"}
+    E       AssertionError: assert {'KB-047', 'KB-999'} == {'KB-047', 'KB-074'}
+    ```
+- **根因**：
+  - `starter/kbqa/loader.py` 第 242–245 行（`26039da`）：
+    ```python
+    match = _DOC_ID.match(path.name)
+    doc_id = str(meta.get("doc_id") or (match.group(1) if match else "")).strip()
+    ```
+    将文件头 `meta.get("doc_id")` 的优先级放在了文件名匹配结果之前。
+- **修复**：
+  - commit `2769712`：
+    - `loader.py` 将 `_DOC_ID` 改为大小写不敏感 `re.compile(r"^(KB-\d+)", re.I)`，一律只从 `path.name` 前缀提取并转大写作为 `doc_id`（无前缀直接返回 `None`）；
+    - 当 YAML 文件头中的 `doc_id` 与文件名编号不一致时，追加一条告警到 `doc.warnings`（会透出到 `/api/health` 的 `kb_warnings`），不静默忽略也不覆盖真实 `doc_id`；
+    - 同步把 `superseded_by` 统一 `.strip().upper()`；将 `index.py` 的 `INDEX_VERSION` 升至 `"bm25-5"` 确保缓存刷新。
+- **回归测试**：
+  - `tests/test_regressions.py::test_loader_uses_filename_doc_id_over_front_matter` 修复后转绿（`pytest tests` 30/30 通过），告警列表也正确记录了 `KB-074` 与 `KB-047` 的不一致提示。
+
+---
+
+## 问题 11：`/api/retrieve` 未按问句中的过去时间与多版本家族生效日期过滤历史政策
+
+- **现象**：
+  - 第二轮反馈：调用 `POST /api/retrieve` 问过去某个时间点/月份的规定时，没有返回当时有效的版本。具体例子：
+    - 问“2026年5月的时候外卖订单的退款期限是多久”，前 5 条应有 `KB-012`；
+    - 问“2026年6月的时候充500送多少”，前 5 条应有 `KB-010`；
+    - 若退款政策再出新版（v3）且 `KB-013` 改为已废止，问“今年7月的时候外卖订单多久内可以退款”，前 5 条应有 `KB-013`。
+  - 对照依据：`knowledge_base/README.md` §2.4 说明旧版保留在原位、状态改为 `已废止` 并写明现行版本是哪一份，“要查‘当时有效’的规定，看各版本的生效日期”。
+- **假设**：
+  - 第一，`/api/chat` 走 `Planner` 会调 `parse_time()` 把问句里的过去时间转成 `as_of` 传给 `Retriever.search()`；但 `/api/retrieve`（`Service.retrieve()`）直接调 `retriever.search(query, top_k=wanted)`，不传 `as_of`，而 `Retriever.search()` 里只写了 `as_of = as_of or self.today`，导致任何过去时间问句都被当成今天（`2026-09-01`）过滤，旧版全被踢掉。
+  - 第二，即便补了 `parse_time()`，`Retriever.__init__` 原来计算 `_effective_to` 时只看单个 `superseded_by` 指向文档的 `effective_from`：如果 v1（`2025-10-01`）和 v2（`2026-06-15`）按 `knowledge_base/README.md` §2.4 都写明现行版 v3（`2026-08-01`）形成**星形结构**，v1 的失效日会被错算成 v3 的 `2026-08-01` 而不是 v2 的 `2026-06-15`，7 月就会同时放行 v1 和 v2；此外原逻辑按月窗口只取月末一天判定，月中切版时也会误排除上半月仍有效的版本。
+  - 第三，自测还发现两处易被忽略的排序干扰：如果对所有带日期的检索都打开 `WINDOW_BOOST = 1.8`，像“2026年6月的时候充500送多少”反而会把 6 月份发布的无关周报（`KB-050`/`KB-051`）拉高，同时问句里的“的时候”会和周报正文撞词把 `KB-010` 挤到第 4 名（在增补 6 月文档后极易跌出前 5）。
+- **验证（含自构造复现用例）**：
+  - 构造用例方法：在 `tests/test_regressions.py` 新增两项隔离回归测试：
+    1. `test_retrieve_point_in_time_policy_versions_two_and_three_versions`：在 `tmp_path` 构造 2 版本会员储值链（`KB-010` `2026-01-01` → `KB-011` `2026-07-01`）、3 版本**星形**退款政策家族（`KB-012` `2025-10-01` 和 `KB-013` `2026-06-15` 均写 `superseded_by: KB-075`，`KB-075` `2026-08-01` 现行），再混入带“2026年6月…的时候”的周报与门店干扰文档。覆盖 8 种场景：2026 年 5 月命中 `KB-012`、2026 年 6 月命中 `KB-010`、今年 7 月命中中间版 `KB-013` 且排除 `KB-012`/`KB-075`、切换日边界 6/14 vs 6/15、无日期默认今天命中 `KB-075`、只说过去年份 `2025年`、带“当时”+明确日期、以及 `2026-05` ISO 年月格式。
+    2. `test_retrieve_point_in_time_linked_chain_and_mid_month_switch`：构造**链式** `KB-012 → KB-013 → KB-075` 且 v3 在 `2026-07-20` 月中切版，验证问“今年7月的时候…”时 `KB-013` 依然在 top-5 中且 `KB-012` 被排除。
+  - 修复前运行测试两项全红：
+    ```text
+    FAILED tests/test_regressions.py::test_retrieve_point_in_time_policy_versions_two_and_three_versions
+    >       assert r_may.hits[0].doc_id == "KB-012"
+    E       AssertionError: assert 'KB-075' == 'KB-012'
+
+    FAILED tests/test_regressions.py::test_retrieve_point_in_time_linked_chain_and_mid_month_switch
+    >       assert "KB-013" in jul_ids
+    E       AssertionError: assert 'KB-013' in ['KB-075', 'KB-031', 'KB-032', 'KB-033', 'KB-034']
+    ```
+  - 同时在临时副本里把真实 35 篇知识库改造成含 3 版本退款政策（分别测试链式与星形）+ `KB-074` 错头通知的模拟第 3 份知识库进行实测：在未去掉 `WINDOW_BOOST` 与“的时候”噪声前，“2026年6月的时候充500送多少”中 `KB-010` 仅排第 4（6.62 分 vs 周报 26.53 分）；去掉无关窗口加权并复用 `planner.py` 的时间虚词清理后，全部 6 条核心检索均命中 **Rank #1**。
+- **根因**：
+  - `starter/kbqa/retriever.py` 第 97–102 行（`26039da`）：仅按单跳 `superseded_by` 计算 `_effective_to`，未按版本家族连通分量排序推导各版本区间；
+  - `starter/kbqa/retriever.py` 第 244–247 行：`search()` 在 `as_of is None` 时未调用 `parse_time(query, self.today)`，且未按日期区间重叠判断生效性；
+  - `starter/kbqa/timeparse.py`：未处理仅含过去年份（如“2025年”）或 ISO 年月（如“2026-05”）的窗口。
+- **修复**：
+  - commit `281d315`：
+    - `retriever.py` 在 `__init__` 中把 `superseded_by` 边建成无向图求连通分量（同一制度的版本家族），对有 `effective_from` 的版本按生效日期升序排列，将每个旧版的 `_effective_to` 设为家族中下一个更晚生效版本的 `effective_from`——同时兼容链式（`v1→v2→v3`）与星形（`v1→v3`、`v2→v3`）；
+    - `_eligible()` 改为支持区间重叠判定（`win_start >= ends` 排除已失效版本，`starts > win_end` 排除当时尚未生效的链内版本），兼容单日查询与整月/月中切版；
+    - `search()` 在 `as_of is None` 时调用 `parse_time()` 推导 `as_of`、`date_window`、`year` 与 `historical = wants_historical(query) and not dated_past`，不盲目开启事件型 `WINDOW_BOOST`，并复用与 `planner.py:305` 一致的纯时间虚词清理（`现在/今天/目前/当前/此刻/的时候`）防止干扰打分；
+    - `timeparse.py` 补充过去单独年份（`year < today.year`）与 ISO `YYYY-MM` 的窗口解析。
+- **回归测试**：
+  - 两项新增回归测试全绿，`pytest tests -v` **32/32 全通过**；清理 `starter/var` 重新执行 `python -m kbqa.rebuild` 并跑公开评测仍保持 **22.00 / 22.00（100.0%）**；模拟第 3 份知识库（链式/星形 3 版本 + 错头 `KB-074`）6 项查询全部 Rank #1 命中。
+
+---
+
 ## 设计取舍与边界拍板
 
 1. **索引缓存存放位置与数据变更感知**：将索引缓存从仓库追踪的 `starter/.cache/index.json` 迁到 `VAR_DIR/index.json`，避免克隆后带脏缓存或 `make rebuild` 污染 Git 工作区；同时为 `clean.db` 记录源库 SHA-256 指纹，保证既支持显式 `make rebuild` 强制重建，也能在仅替换 `DATA_DIR`/`KB_DIR` 启动时自动刷新。
@@ -311,3 +429,6 @@ python3 eval/run_eval.py --base-url http://localhost:8000 --questions eval/publi
 3. **测试复现暴露了未预料到的环境与夹具隐患**：
    - AI 编写 `test_health_kb_docs_counts_indexed_docs_not_all_files` 时直接对已初始化的 `Service` 再次调用 `rebuild(only_if_missing=False)`，在 Windows 实测立刻撞出 `PermissionError: [WinError 32]`（SQLite 句柄未关闭），借此顺手修补了 `Service.rebuild()` 重复重建的资源释放。
    - 单独跑新测试通过后，全量跑 `pytest tests` 立刻翻红，才实证了 `conftest.py` 类级覆盖 `Retriever.search` 的跨测试污染问题，而不是只靠单文件运行就草率收工。
+4. **第二轮时间检索初版误把 `WINDOW_BOOST` 带进了 `/api/retrieve`**：
+   - 第二轮修问题 11 时，初版代码在 `Retriever.search()` 里把 `parse_time` 解出来的月份区间顺手赋给了 `window`，导致 `WINDOW_BOOST = 1.8` 对所有带日期的政策查询都生效。
+   - 在隔离合成测试里 32 项测试虽然全绿，但拿到真实 35 篇知识库做对照排查时发现，“2026年6月的时候充500送多少”里 `KB-010` 因为 6 月份周报/活动文档被乘了 1.8 倍加上“的时候”撞词，掉到了第 4 名（分差很窄）。排查每个 token 的 BM25 得分后，把 `WINDOW_BOOST` 收回给显式传参的事件检索场景，并同步 `planner.py` 的时间虚词清理，最终 `KB-010` 回到第 1 名，且公开 15 题检索无一退步。

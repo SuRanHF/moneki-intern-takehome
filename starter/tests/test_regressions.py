@@ -501,3 +501,125 @@ def test_loader_uses_filename_doc_id_over_front_matter(tmp_path: Path):
     res = retriever.search("冷链巡检什么时候执行", top_k=2)
     assert res.hits[0].doc_id == "KB-074"
     assert res.hits[0].chunk_id.startswith("KB-074#")
+
+
+def test_retrieve_point_in_time_policy_versions_two_and_three_versions(tmp_path: Path):
+    """knowledge_base/README.md §2.4：问过去某时间的规定时，应按各版本生效日期返回当时有效的版本。"""
+    # 会员储值 2 版本链：KB-010 (2026-01-01) -> KB-011 (2026-07-01)
+    (tmp_path / "KB-010_会员储值政策_v1.md").write_text(
+        "---\ndoc_id: KB-010\ntitle: 会员储值政策 v1\nstatus: 已废止\n"
+        "effective_from: 2026-01-01\nsuperseded_by: KB-011\n---\n\n"
+        "# 会员储值政策 v1\n\n生效日期：2026-01-01。\n单笔充值满 500 元，赠送 50 元。\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-011_会员储值政策_v2.md").write_text(
+        "---\ndoc_id: KB-011\ntitle: 会员储值政策 v2\nstatus: 现行\n"
+        "effective_from: 2026-07-01\n---\n\n"
+        "# 会员储值政策 v2\n\n生效日期：2026-07-01。\n单笔充值满 500 元，赠送 60 元。\n",
+        encoding="utf-8",
+    )
+    # 退款政策 3 版本星形指向现行版（KB-012 与 KB-013 都写 superseded_by: KB-075）
+    (tmp_path / "KB-012_退款政策_v1.md").write_text(
+        "---\ndoc_id: KB-012\ntitle: 退款政策 v1\nstatus: 已废止\n"
+        "effective_from: 2025-10-01\nsuperseded_by: KB-075\n---\n\n"
+        "# 退款政策 v1\n\n外卖订单送达后 72 小时内可以申请退款。\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-013_退款政策_v2.md").write_text(
+        "---\ndoc_id: KB-013\ntitle: 退款政策 v2\nstatus: 已废止\n"
+        "effective_from: 2026-06-15\nsuperseded_by: KB-075\n---\n\n"
+        "# 退款政策 v2\n\n外卖订单送达后 24 小时内可以申请退款。\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-075_退款政策_v3.md").write_text(
+        "---\ndoc_id: KB-075\ntitle: 退款政策 v3\nstatus: 现行\n"
+        "effective_from: 2026-08-01\n---\n\n"
+        "# 退款政策 v3\n\n外卖订单送达后 12 小时内可以申请退款。\n",
+        encoding="utf-8",
+    )
+    # 额外文档用于填满 top-5，并混入 2026-06 周报含“的时候”干扰词，验证不被误加权挤掉 KB-010
+    (tmp_path / "KB-050_6月周报.md").write_text(
+        "---\ndoc_id: KB-050\ntitle: 2026年6月门店周报 S02\nstatus: 归档\n"
+        "effective_from: 2026-06-22\n---\n\n2026 年 6 月高峰的时候客流非常旺。\n",
+        encoding="utf-8",
+    )
+    for idx in range(1, 4):
+        (tmp_path / f"KB-03{idx}_门店档案.md").write_text(
+            f"---\ndoc_id: KB-03{idx}\ntitle: 门店档案 S0{idx}\nstatus: 现行\n"
+            "effective_from: 2026-01-01\n---\n\n门店基本信息。\n",
+            encoding="utf-8",
+        )
+
+    index = build_index(tmp_path)
+    retriever = Retriever(index, today=date(2026, 9, 1))
+
+    # 1. 2026 年 5 月：退款政策应命中 KB-012，排除 KB-013 / KB-075
+    r_may = retriever.search("2026年5月的时候外卖订单的退款期限是多久", top_k=5)
+    may_ids = [h.doc_id for h in r_may.hits]
+    assert r_may.hits[0].doc_id == "KB-012"
+    assert "KB-013" not in may_ids and "KB-075" not in may_ids
+
+    # 2. 2026 年 6 月：充值政策应命中 KB-010（稳居前列），排除尚未生效的 KB-011
+    r_jun = retriever.search("2026年6月的时候充500送多少", top_k=5)
+    jun_ids = [h.doc_id for h in r_jun.hits]
+    assert "KB-010" in jun_ids[:2]
+    assert "KB-011" not in jun_ids
+
+    # 3. 今年 7 月（3 版本链中间版本，且为星形 superseded_by）：应命中 KB-013，排除 KB-012 / KB-075
+    r_jul = retriever.search("今年7月的时候外卖订单多久内可以退款", top_k=5)
+    jul_ids = [h.doc_id for h in r_jul.hits]
+    assert r_jul.hits[0].doc_id == "KB-013"
+    assert "KB-012" not in jul_ids and "KB-075" not in jul_ids
+
+    # 4. 精确切换日边界：6月14日 -> KB-012，6月15日 -> KB-013
+    assert retriever.search("2026年6月14日外卖订单退款期限", top_k=5).hits[0].doc_id == "KB-012"
+    assert retriever.search("2026年6月15日外卖订单退款期限", top_k=5).hits[0].doc_id == "KB-013"
+
+    # 5. 无时间词（默认今天 2026-09-01）：应命中现行版 KB-075，排除旧版
+    r_now = retriever.search("外卖订单多久内可以申请退款", top_k=5)
+    now_ids = [h.doc_id for h in r_now.hits]
+    assert r_now.hits[0].doc_id == "KB-075"
+    assert "KB-012" not in now_ids and "KB-013" not in now_ids
+
+    # 6. 过去年份无月份（2025 年）：应命中 KB-012
+    assert retriever.search("2025年外卖订单退款政策", top_k=5).hits[0].doc_id == "KB-012"
+
+    # 7. 带“当时”历史词且有明确日期：仍只命中当时有效版本，不被其它版本污染
+    r_may_hist = retriever.search("2026年5月当时外卖订单怎么退款", top_k=5)
+    assert r_may_hist.hits[0].doc_id == "KB-012"
+    assert "KB-075" not in [h.doc_id for h in r_may_hist.hits]
+
+    # 8. ISO 年月格式（2026-05）：同样解析为该月区间
+    assert retriever.search("2026-05 外卖订单退款期限", top_k=5).hits[0].doc_id == "KB-012"
+
+
+def test_retrieve_point_in_time_linked_chain_and_mid_month_switch(tmp_path: Path):
+    """链式 superseded_by（v1->v2->v3）与月中切版（7月20日切版问7月）均能命中当时有效版本。"""
+    (tmp_path / "KB-012_退款_v1.md").write_text(
+        "---\ndoc_id: KB-012\ntitle: 退款政策 v1\nstatus: 已废止\n"
+        "effective_from: 2025-10-01\nsuperseded_by: KB-013\n---\n\n外卖订单 72 小时内退款。\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-013_退款_v2.md").write_text(
+        "---\ndoc_id: KB-013\ntitle: 退款政策 v2\nstatus: 已废止\n"
+        "effective_from: 2026-06-15\nsuperseded_by: KB-075\n---\n\n外卖订单 24 小时内退款。\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "KB-075_退款_v3.md").write_text(
+        "---\ndoc_id: KB-075\ntitle: 退款政策 v3\nstatus: 现行\n"
+        "effective_from: 2026-07-20\n---\n\n外卖订单 12 小时内退款。\n",
+        encoding="utf-8",
+    )
+    for idx in range(1, 5):
+        (tmp_path / f"KB-03{idx}_门店.md").write_text(
+            f"---\ndoc_id: KB-03{idx}\ntitle: 门店 S0{idx}\nstatus: 现行\n"
+            "effective_from: 2026-01-01\n---\n\n门店说明。\n",
+            encoding="utf-8",
+        )
+
+    index = build_index(tmp_path)
+    retriever = Retriever(index, today=date(2026, 9, 1))
+    r_jul = retriever.search("今年7月的时候外卖订单多久内可以退款", top_k=5)
+    jul_ids = [h.doc_id for h in r_jul.hits]
+    assert "KB-013" in jul_ids
+    assert "KB-012" not in jul_ids

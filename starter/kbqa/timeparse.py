@@ -15,6 +15,7 @@ _NUM = r"\d{1,2}|[一二三四五六七八九十]{1,3}"
 _MONTH = re.compile(r"(%s)\s*月(?:份)?" % _NUM)
 _YEAR = re.compile(r"(20\d{2})\s*年")
 _FULL_DATE = re.compile(r"(20\d{2})[-/年]\s*(\d{1,2})[-/月]\s*(\d{1,2})\s*[日号]?")
+_YEAR_MONTH = re.compile(r"(20\d{2})[-/](\d{1,2})(?![-/]\d)")
 _DAY = re.compile(r"(%s)\s*[日号]" % _NUM)
 _WEEK = re.compile(r"第\s*(%s)\s*周" % _NUM)
 _RANGE = r"(?:到|至|~|～|-|—|–)"
@@ -117,9 +118,19 @@ def parse_time(text: str, today: date) -> TimeSpec:
     rest, ranged = _ranges(rest, base_year, spec)
     windows.extend(ranged)
     if not windows:
+        for match in _YEAR_MONTH.finditer(rest):
+            y, m = int(match.group(1)), int(match.group(2))
+            if 1 <= m <= 12:
+                windows.append(month_window(y, m))
+                spec.labels.append(match.group(0))
+                rest = rest.replace(match.group(0), "", 1)
+    if not windows:
         windows.extend(_month_and_day_windows(rest, base_year, today, spec))
 
     windows.extend(_relative_windows(cleaned, today, spec, bool(windows)))
+    if not windows and year is not None and year < today.year:
+        windows.append((date(year, 1, 1).isoformat(), date(year, 12, 31).isoformat()))
+        spec.labels.append("%d年" % year)
 
     spec.relative_now = any(word in cleaned for word in ("今天", "现在", "目前", "当前", "此刻"))
     if any(word in cleaned for word in RELATIVE_WHOLE) and not windows:

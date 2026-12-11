@@ -10,6 +10,7 @@ from typing import Optional
 from .entities import wants_historical
 from .index import BM25Index, load_index
 from .sanitize import sanitize
+from .timeparse import parse_time
 from .tokenizer import content_tokens, tokenize
 
 ALIAS_WEIGHT = 0.6
@@ -94,17 +95,64 @@ class Retriever:
         self.today = today
         self._effective_to: dict[str, Optional[str]] = {}
         self._in_chain: set[str] = set()
+        # 把 superseded_by 关系组成版本家族连通分量：无论旧版指向“下一版”（v1->v2->v3）
+        # 还是按知识库说明全部指向“现行版”（v1->v3、v2->v3），按 effective_from 排序后
+        # 都能准确确定每个版本的失效边界。
+        neighbors: dict[str, set[str]] = {}
         for doc_id, meta in index.docs_meta.items():
             successor = meta.get("superseded_by")
             if successor and successor in index.docs_meta:
-                self._effective_to[doc_id] = index.docs_meta[successor].get("effective_from")
+                neighbors.setdefault(doc_id, set()).add(successor)
+                neighbors.setdefault(successor, set()).add(doc_id)
                 self._in_chain.add(doc_id)
                 self._in_chain.add(successor)
+
+        visited: set[str] = set()
+        for start_id in sorted(neighbors):
+            if start_id in visited:
+                continue
+            stack = [start_id]
+            component: list[str] = []
+            while stack:
+                node = stack.pop()
+                if node in visited:
+                    continue
+                visited.add(node)
+                component.append(node)
+                stack.extend(neighbors.get(node, ()))
+            dated = [
+                doc_id
+                for doc_id in component
+                if index.docs_meta[doc_id].get("effective_from")
+            ]
+            dated.sort(
+                key=lambda did: (
+                    index.docs_meta[did]["effective_from"],
+                    0 if index.docs_meta[did].get("superseded_by") else 1,
+                    did,
+                )
+            )
+            for idx, doc_id in enumerate(dated[:-1]):
+                starts = index.docs_meta[doc_id]["effective_from"]
+                next_start = next(
+                    (
+                        index.docs_meta[later]["effective_from"]
+                        for later in dated[idx + 1 :]
+                        if index.docs_meta[later]["effective_from"] > starts
+                    ),
+                    index.docs_meta[dated[idx + 1]]["effective_from"],
+                )
+                self._effective_to[doc_id] = next_start
 
     # -- 元数据过滤 -------------------------------------------------------------
 
     def _eligible(
-        self, doc_id: str, as_of: date, store_id: Optional[str], historical: bool = False
+        self,
+        doc_id: str,
+        as_of: date,
+        store_id: Optional[str],
+        historical: bool = False,
+        date_window: Optional[tuple[str, str]] = None,
     ) -> Optional[str]:
         """返回排除原因；返回 None 表示这篇文档可以进入打分。
 
@@ -116,14 +164,20 @@ class Retriever:
             return "文档声明只适用于 %s，与问题里的 %s 不符" % (",".join(meta.get("stores") or []), store_id)
         if historical:
             return None
+        win_start, win_end = date_window if date_window else (as_of.isoformat(), as_of.isoformat())
         ends = self._effective_to.get(doc_id)
-        if ends and as_of.isoformat() >= ends:
-            return "该版本自 %s 起已被 %s 取代" % (ends, meta.get("superseded_by"))
-        if not ends and meta.get("status") == "已废止" and meta.get("superseded_by"):
+        if ends and win_start >= ends:
+            return "该版本自 %s 起已被后续版本取代" % ends
+        if (
+            not ends
+            and as_of >= self.today
+            and meta.get("status") == "已废止"
+            and meta.get("superseded_by")
+        ):
             return "该版本已废止并被 %s 取代" % meta.get("superseded_by")
         starts = meta.get("effective_from")
-        if starts and starts > as_of.isoformat() and doc_id in self._in_chain:
-            return "该版本自 %s 起才生效，晚于问题所指的 %s" % (starts, as_of.isoformat())
+        if starts and starts > win_end and doc_id in self._in_chain:
+            return "该版本自 %s 起才生效，晚于问题所指的 %s" % (starts, win_end)
         return None
 
     def _multiplier(
@@ -241,15 +295,35 @@ class Retriever:
         numeric: bool = False,
         historical: Optional[bool] = None,
     ) -> SearchResult:
-        as_of = as_of or self.today
+        date_window: Optional[tuple[str, str]] = None
+        dated_past = False
+        score_query = query or ""
+        if as_of is None:
+            spec = parse_time(score_query, self.today)
+            as_of = spec.as_of or self.today
+            if spec.windows and as_of < self.today:
+                dated_past = True
+                date_window = (
+                    spec.windows[0][0],
+                    min(spec.windows[-1][1], self.today.isoformat()),
+                )
+            if year is None and spec.year and (spec.windows or spec.year != self.today.year):
+                year = spec.year
+            # 与 planner._build_search_query 一致：纯时间定位虚词只参与解析 as_of，
+            # 不应进入 BM25 打分干扰正文相关度（例如“的时候”误命中周报）。
+            cleaned = score_query
+            for word in ("现在", "今天", "目前", "当前", "此刻", "的时候"):
+                cleaned = cleaned.replace(word, "")
+            score_query = cleaned.strip() or score_query
         if historical is None:
-            # `/api/retrieve` 没有规划器，问句里的“旧口径/以前”只能在这里认。
-            historical = wants_historical(query)
+            # `/api/retrieve` 没有规划器，问句里的“旧口径/以前”只能在这里认；
+            # 若问句已指明具体的过去时间点/月份，则按生效日期精准过滤。
+            historical = wants_historical(query) and not dated_past
         allowed: set[int] = set()
         filtered: list[dict] = []
         excluded: set[str] = set()
         for doc_id in self.index.docs_meta:
-            reason = self._eligible(doc_id, as_of, store_id, historical)
+            reason = self._eligible(doc_id, as_of, store_id, historical, date_window)
             if reason:
                 excluded.add(doc_id)
                 filtered.append({"doc_id": doc_id, "reason": reason})
@@ -257,8 +331,8 @@ class Retriever:
             if chunk.doc_id not in excluded:
                 allowed.add(position)
 
-        scores = self.index.score_terms(self._weights(query), allowed)
-        concepts, expansions = self._concept_scores(query, allowed)
+        scores = self.index.score_terms(self._weights(score_query), allowed)
+        concepts, expansions = self._concept_scores(score_query, allowed)
         for position, score in concepts.items():
             scores[position] = scores.get(position, 0.0) + score
         best_of_doc: dict[str, float] = {}
@@ -321,10 +395,10 @@ class Retriever:
         return SearchResult(
             hits=hits,
             query=query,
-            terms=content_tokens(query),
+            terms=content_tokens(score_query),
             expansions=expansions,
             filtered=filtered,
-            coverage=self._coverage(query, adjusted, top_k),
+            coverage=self._coverage(score_query, adjusted, top_k),
         )
 
     def _coverage(self, query: str, adjusted: list[tuple[float, int]], top_k: int) -> float:

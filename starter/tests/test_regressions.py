@@ -434,3 +434,41 @@ def test_parse_amount_and_qty_reject_non_finite_and_bad_dates(client):
 
     resp = client.get("/api/metrics/summary", params={"start": "20260601", "end": "2026-06-30"})
     assert resp.status_code == 400
+
+
+def test_zero_amount_rows_excluded_from_valid_sales_rows(tmp_path: Path):
+    """KB-001 §4 + 契约 §1：金额为 0（0.00 / ¥0.00 / 0）既不是销售行也不是退款行，不计入 valid_sales_rows。"""
+    data_dir = tmp_path / "data"
+    kb_dir = tmp_path / "kb"
+    var_dir = tmp_path / "var"
+    data_dir.mkdir()
+    kb_dir.mkdir()
+    (kb_dir / "KB-001_手册.md").write_text("# 手册\n内容", encoding="utf-8")
+
+    _make_source_db(
+        data_dir / "pos.db",
+        [
+            ("ORD001", "2026-06-01", "S01", "P01", "1", "32.00", "微信"),
+            ("ORD001", "2026-06-02", "S01", "P01", "1", "-32.00", "微信"),
+            ("ORD002", "2026-06-01", "S01", "P01", "1", "0.00", "微信"),
+            ("ORD003", "2026-06-01", "S01", "P01", "1", "¥0.00", "微信"),
+            ("ORD004", "2026-06-01", "S01", "P02", "2", "0", "支付宝"),
+            ("ORD005", "2026-06-01", "S01", "P02", "1", "-0.00", "现金"),
+        ],
+    )
+
+    svc = Service(_make_settings(data_dir, kb_dir, var_dir))
+    try:
+        health = svc.health()
+        assert health["valid_sales_rows"] == 2
+        assert health["cleaning_report"]["kept_rows"] == 2
+        assert health["cleaning_report"]["kept_sales_rows"] == 1
+        assert health["cleaning_report"]["kept_refund_rows"] == 1
+
+        summary = svc.metrics_summary("2026-06-01", "2026-06-02")
+        assert summary["net_revenue"] == 0.0
+        assert summary["refund_amount"] == 32.0
+        assert summary["orders"] == 1
+        assert summary["qty"] == 0
+    finally:
+        svc.tools.close()

@@ -93,11 +93,16 @@ class CleaningReport:
     kept_refund_rows: int = 0
     removed: dict[str, int] = field(default_factory=lambda: {k: 0 for k in REMOVAL_REASONS})
     note_unparseable_amount: int = 0
+    note_zero_amount: int = 0
 
     def as_dict(self) -> dict:
         return {
             "raw_rows": self.raw_rows,
-            "removed": dict(self.removed, note_unparseable_amount=self.note_unparseable_amount),
+            "removed": dict(
+                self.removed,
+                note_unparseable_amount=self.note_unparseable_amount,
+                note_zero_amount=self.note_zero_amount,
+            ),
             "kept_rows": self.kept_rows,
             "kept_sales_rows": self.kept_sales_rows,
             "kept_refund_rows": self.kept_refund_rows,
@@ -151,6 +156,11 @@ def clean_rows(
             report.removed["6_duplicate_row"] += 1
             continue
         seen.add(key)
+        # KB-001 §4：销售行要求 amount > 0，退款行要求 amount < 0；
+        # 金额为 0 的行既不是销售行也不是退款行，不计入有效销售明细（契约 §1）。
+        if cents == 0:
+            report.note_zero_amount += 1
+            continue
         kept.append(key + (1 if cents < 0 else 0,))
     report.kept_rows = len(kept)
     report.kept_refund_rows = sum(1 for row in kept if row[-1])
@@ -173,7 +183,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
-CLEANER_VERSION = "cleaner-2"
+CLEANER_VERSION = "cleaner-3"
 
 
 def source_fingerprint(source: Path) -> str:
